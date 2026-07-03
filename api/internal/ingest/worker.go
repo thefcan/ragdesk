@@ -37,11 +37,24 @@ type Worker struct {
 	store *store.Store
 	ai    *ai.Client
 	log   *slog.Logger
+
+	// RetryDelays are the waits between ingestion attempts while the AI
+	// service is unavailable (each attempt already includes the client's own
+	// wake-and-retry). Retrying blocks the single worker, so the schedule is
+	// short and bounded. Overridable in tests.
+	RetryDelays []time.Duration
 }
 
 // NewWorker builds a Worker.
 func NewWorker(rdb *redis.Client, st *store.Store, aiClient *ai.Client, log *slog.Logger) *Worker {
-	return &Worker{rdb: rdb, queue: NewQueue(rdb), store: st, ai: aiClient, log: log}
+	return &Worker{
+		rdb:         rdb,
+		queue:       NewQueue(rdb),
+		store:       st,
+		ai:          aiClient,
+		log:         log,
+		RetryDelays: []time.Duration{30 * time.Second, time.Minute},
+	}
 }
 
 // Run recovers any pending work, then consumes the queue until ctx is cancelled.
@@ -88,21 +101,53 @@ func (w *Worker) Recover(ctx context.Context) {
 	}
 }
 
-// Process ingests a single document, updating its status.
+// Process ingests a single document, updating its status. Transient AI
+// unavailability (a free-tier cold start, a blip) is retried on a short
+// schedule instead of failing the document; permanent errors fail it
+// immediately as before.
 func (w *Worker) Process(ctx context.Context, documentID string) {
 	workspaceID, text, err := w.store.DocumentText(ctx, documentID)
 	if err != nil {
 		w.log.Error("ingest: load document", slog.String("document_id", documentID), slog.Any("err", err))
 		return
 	}
-	count, err := w.ai.Ingest(ctx, documentID, workspaceID, text)
-	if err != nil {
-		w.log.Error("ingest: ai", slog.String("document_id", documentID), slog.Any("err", err))
-		if mErr := w.store.MarkDocumentFailed(ctx, documentID, "ingestion failed"); mErr != nil {
-			w.log.Error("ingest: mark failed", slog.Any("err", mErr))
+
+	var count int
+	for attempt := 0; ; attempt++ {
+		count, err = w.ai.Ingest(ctx, documentID, workspaceID, text)
+		if err == nil {
+			break
 		}
-		return
+		if ctx.Err() != nil {
+			// Shutting down: leave the document pending so Recover requeues
+			// it on the next start instead of marking it failed spuriously.
+			w.log.Warn("ingest: interrupted by shutdown", slog.String("document_id", documentID))
+			return
+		}
+		if !errors.Is(err, ai.ErrUnavailable) || attempt >= len(w.RetryDelays) {
+			w.log.Error("ingest: ai", slog.String("document_id", documentID), slog.Any("err", err))
+			reason := "ingestion failed"
+			if errors.Is(err, ai.ErrUnavailable) {
+				reason = "ingestion failed: assistant service unavailable"
+			}
+			if mErr := w.store.MarkDocumentFailed(ctx, documentID, reason); mErr != nil {
+				w.log.Error("ingest: mark failed", slog.Any("err", mErr))
+			}
+			return
+		}
+		delay := w.RetryDelays[attempt]
+		w.log.Warn("ingest: ai unavailable, retrying",
+			slog.String("document_id", documentID),
+			slog.Int("attempt", attempt+1),
+			slog.Duration("delay", delay),
+			slog.Any("err", err))
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return // stays pending; Recover requeues on next start
+		}
 	}
+
 	if err := w.store.MarkDocumentReady(ctx, documentID, count); err != nil {
 		w.log.Error("ingest: mark ready", slog.Any("err", err))
 		return
