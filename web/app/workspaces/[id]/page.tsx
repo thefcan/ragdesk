@@ -8,6 +8,7 @@ import {
   createDocument,
   deleteDocument,
   reingestDocument,
+  wakeAI,
   ApiError,
   type Document,
 } from "@/lib/api";
@@ -73,6 +74,9 @@ export default function WorkspacePage() {
 
   useEffect(() => {
     load();
+    // Uploads go through the AI service; only a browser-originated request
+    // can wake it when it slept, so start it warming as the page opens.
+    wakeAI();
   }, [load]);
 
   // Poll while a document is still being ingested, so status flips live.

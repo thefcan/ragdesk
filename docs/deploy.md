@@ -53,13 +53,24 @@ web app — all on Render's free tier.
 
 ## Cold starts
 
-Free services spin down after ~15 minutes idle, and a POST against a slept
-service fails instantly with 502 from Render's proxy **without waking it** —
-only a plain GET does. The api handles this itself: on a transient gateway
-failure it wakes the AI service with `GET /healthz`, retries, and streams a
-`{"type":"status","content":"waking"}` event so the UI can say what is
-happening. Expect the **first message after idle to take ~30–90 s**; everything
-after that is instant. Wake behavior is observable at `/metrics` via
+Free services spin down after ~15 minutes idle, and — verified live — Render
+only wakes a slept service for **external** requests: server-to-server calls
+(any method, fresh or pooled connections) fail instantly with 502 from the
+hibernation proxy and never trigger a wake. So the wake-up is split across
+the two places that can do their part:
+
+- **The browser fires the spark**: the web app pings the AI service's
+  `/healthz` (`no-cors`, fire-and-forget) when the chat or documents page
+  opens and on every send — a browser request is external, so it wakes the
+  service while the user is still typing.
+- **The api waits and retries**: on a transient 502/503/504 it drops stale
+  pooled connections, polls `GET /healthz` on fresh connections until the
+  service actually answers (90s budget), then retries — streaming a
+  `{"type":"status","content":"waking"}` event so the UI can say what is
+  happening.
+
+Expect the **first message after idle to take ~20–60 s**; everything after
+that is instant. Wake behavior is observable at `/metrics` via
 `ragdesk_ai_wakes_total`, `ragdesk_ai_retries_total` and
 `ragdesk_ai_upstream_errors_total`.
 

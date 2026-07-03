@@ -5,7 +5,7 @@ import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { chat, ApiError, type Source, type ChatTurn } from "@/lib/api";
+import { chat, wakeAI, ApiError, type Source, type ChatTurn } from "@/lib/api";
 import { getToken, clearToken } from "@/lib/auth";
 
 type Message = {
@@ -47,6 +47,13 @@ export default function ChatPage() {
   const formRef = useRef<HTMLFormElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
 
+  // Start waking the (possibly slept) AI service the moment the page opens —
+  // only a browser-originated request can wake it, and by the time the first
+  // question is sent it is usually already up.
+  useEffect(() => {
+    wakeAI();
+  }, []);
+
   // Stick to the bottom while new tokens stream in — unless the user has
   // scrolled up to re-read, in which case leave them where they are.
   useEffect(() => {
@@ -74,6 +81,7 @@ export default function ChatPage() {
   async function run(q: string, history: ChatTurn[]) {
     const token = getToken();
     if (!token) return;
+    wakeAI(); // the tab may have idled long enough for the service to sleep again
     setStreaming(true);
     try {
       await chat(

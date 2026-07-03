@@ -107,3 +107,7 @@ services:
     envVars:
       - key: NEXT_PUBLIC_API_URL # https://ragdesk-api.onrender.com (set before first build)
         sync: false
+      # The browser pings this to wake the slept AI service (Render only wakes
+      # free services for external requests; server-to-server calls 502).
+      - key: NEXT_PUBLIC_AI_URL # https://ragdesk-ai.onrender.com (set before first build)
+        sync: false

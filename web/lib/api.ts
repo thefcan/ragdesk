@@ -1,4 +1,18 @@
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8080";
+const AI_URL = process.env.NEXT_PUBLIC_AI_URL ?? "";
+
+// Render's hibernation only wakes a slept free-tier service for requests that
+// arrive from OUTSIDE: the api's own server-side calls (any method, fresh or
+// pooled connections — verified live) fail fast with 502 and never trigger a
+// wake. The browser IS outside, so a fire-and-forget ping from here starts
+// the AI service while the user is still reading or typing; the api's
+// wake-poll then holds the chat request until the service is up.
+export function wakeAI(): void {
+  if (!AI_URL) return;
+  void fetch(`${AI_URL}/healthz`, { mode: "no-cors", cache: "no-store" }).catch(() => {
+    // Best-effort: the answer path has its own retry.
+  });
+}
 
 export type User = { id: string; email: string; created_at: string };
 export type Workspace = {
