@@ -13,6 +13,10 @@ type Message = {
   content: string;
   sources?: Source[];
   error?: string;
+  // The failed question can be resent (upstream was waking/interrupted).
+  retryable?: boolean;
+  // The AI service is cold-starting; the answer will follow, just slower.
+  waking?: boolean;
 };
 
 const EXAMPLES = [
@@ -66,10 +70,50 @@ export default function ChatPage() {
     ta.style.height = `${Math.min(ta.scrollHeight, 160)}px`;
   }
 
-  async function send(raw: string) {
+  // run streams one answer into the (already appended) last assistant bubble.
+  async function run(q: string, history: ChatTurn[]) {
     const token = getToken();
+    if (!token) return;
+    setStreaming(true);
+    try {
+      await chat(
+        token,
+        workspaceId,
+        q,
+        {
+          onStatus: (st) => {
+            if (st === "waking") patchLast((m) => ({ ...m, waking: true }));
+          },
+          onSources: (s) => patchLast((m) => ({ ...m, sources: s, waking: false })),
+          onToken: (t) => patchLast((m) => ({ ...m, content: m.content + t, waking: false })),
+          onError: (msg, retryable) =>
+            patchLast((m) => ({ ...m, error: msg, retryable, waking: false })),
+        },
+        history,
+      );
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearToken();
+        router.push("/login");
+        return;
+      }
+      // Network failures and gateway/rate-limit statuses are worth a retry;
+      // client errors (quota reached, question too long) are not.
+      const retryable = !(err instanceof ApiError) || err.status >= 429;
+      patchLast((m) => ({
+        ...m,
+        error: err instanceof Error ? err.message : "chat failed",
+        retryable,
+        waking: false,
+      }));
+    } finally {
+      setStreaming(false);
+    }
+  }
+
+  async function send(raw: string) {
     const q = raw.trim();
-    if (!token || !q || streaming) return;
+    if (!q || streaming || !getToken()) return;
 
     // Prior turns become follow-up context (skip empties and failed answers).
     const history: ChatTurn[] = messages
@@ -83,30 +127,21 @@ export default function ChatPage() {
     ]);
     setInput("");
     if (taRef.current) taRef.current.style.height = "auto";
-    setStreaming(true);
+    await run(q, history);
+  }
 
-    try {
-      await chat(
-        token,
-        workspaceId,
-        q,
-        {
-          onSources: (s) => patchLast((m) => ({ ...m, sources: s })),
-          onToken: (t) => patchLast((m) => ({ ...m, content: m.content + t })),
-          onError: (msg) => patchLast((m) => ({ ...m, error: msg })),
-        },
-        history,
-      );
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        clearToken();
-        router.push("/login");
-        return;
-      }
-      patchLast((m) => ({ ...m, error: err instanceof Error ? err.message : "chat failed" }));
-    } finally {
-      setStreaming(false);
-    }
+  // retry resends the last question into the same bubble. It issues a fresh
+  // request (and is metered as one); only offered on the trailing message.
+  async function retry() {
+    if (streaming || messages.length < 2) return;
+    const question = messages[messages.length - 2];
+    if (question.role !== "user") return;
+    const history: ChatTurn[] = messages
+      .slice(0, -2)
+      .filter((m) => m.content.trim() && !m.error)
+      .map((m) => ({ role: m.role, content: m.content }));
+    patchLast(() => ({ role: "assistant", content: "" }));
+    await run(question.content, history);
   }
 
   function onSubmit(e: React.FormEvent<HTMLFormElement>) {
@@ -183,6 +218,11 @@ export default function ChatPage() {
                     message={m}
                     index={i}
                     thinking={streaming && i === messages.length - 1}
+                    onRetry={
+                      !streaming && m.retryable && i === messages.length - 1
+                        ? () => void retry()
+                        : undefined
+                    }
                   />
                 ),
               )}
@@ -263,10 +303,12 @@ function AssistantBubble({
   message,
   index,
   thinking,
+  onRetry,
 }: {
   message: Message;
   index: number;
   thinking: boolean;
+  onRetry?: () => void;
 }) {
   // Turn each [n] citation marker into a clickable anchor scoped to this turn.
   const withCitations = message.content.replace(
@@ -312,12 +354,31 @@ function AssistantBubble({
               {withCitations}
             </ReactMarkdown>
           </div>
+        ) : message.waking ? (
+          <div className="flex items-center gap-3 py-1">
+            <ThinkingDots />
+            <p className="text-sm text-slate-500">
+              Waking up the assistant — free services sleep when idle; this can take up to a
+              minute.
+            </p>
+          </div>
         ) : thinking ? (
           <ThinkingDots />
         ) : null}
 
         {message.error && (
-          <p className="mt-2 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{message.error}</p>
+          <div className="mt-2 flex items-center justify-between gap-3 rounded-lg bg-red-50 px-3 py-2">
+            <p className="text-sm text-red-700">{message.error}</p>
+            {onRetry && (
+              <button
+                type="button"
+                onClick={onRetry}
+                className="shrink-0 rounded-md border border-red-200 bg-white px-2.5 py-1 text-xs font-semibold text-red-700 transition hover:bg-red-100"
+              >
+                Retry
+              </button>
+            )}
+          </div>
         )}
 
         {message.sources && message.sources.length > 0 && (

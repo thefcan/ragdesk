@@ -164,7 +164,10 @@ export type ChatTurn = { role: "user" | "assistant"; content: string };
 type ChatHandlers = {
   onSources?: (sources: Source[]) => void;
   onToken?: (token: string) => void;
-  onError?: (message: string) => void;
+  // A "waking" status means the AI service is cold-starting; the answer will
+  // follow, just slower than usual.
+  onStatus?: (status: string) => void;
+  onError?: (message: string, retryable?: boolean) => void;
 };
 
 export async function chat(
@@ -200,10 +203,13 @@ export async function chat(
         type: string;
         sources?: Source[];
         content?: string;
+        retryable?: boolean;
       };
       if (event.type === "sources") handlers.onSources?.(event.sources ?? []);
       else if (event.type === "token") handlers.onToken?.(event.content ?? "");
-      else if (event.type === "error") handlers.onError?.(event.content ?? "the assistant is unavailable");
+      else if (event.type === "status") handlers.onStatus?.(event.content ?? "");
+      else if (event.type === "error")
+        handlers.onError?.(event.content ?? "the assistant is unavailable", event.retryable);
     }
   }
 }
