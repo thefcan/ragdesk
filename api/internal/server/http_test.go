@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -227,6 +228,76 @@ func TestChatStreaming(t *testing.T) {
 	h.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusNotFound {
 		t.Fatalf("foreign workspace chat status = %d, want 404", rec2.Code)
+	}
+}
+
+// TestChatStreamIsNotBuffered guards the streaming path: tokens must reach the
+// client while the AI service is still producing, not after the handler
+// returns. It fails if the chat route is ever wrapped in buffering middleware
+// such as http.TimeoutHandler.
+func TestChatStreamIsNotBuffered(t *testing.T) {
+	const holdBack = 750 * time.Millisecond
+	aiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = io.WriteString(w, `{"type":"token","content":"early"}`+"\n")
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		time.Sleep(holdBack)
+		_, _ = io.WriteString(w, `{"type":"done"}`+"\n")
+	}))
+	defer aiSrv.Close()
+
+	h := newTestServer(t, aiSrv.URL)
+	_, body := doJSON(t, h, http.MethodPost, "/auth/register", "", map[string]any{
+		"email": "alice@example.com", "password": "supersecret",
+	})
+	token, _ := body["token"].(string)
+	ws, _ := body["workspace"].(map[string]any)
+	wsID, _ := ws["id"].(string)
+	if token == "" || wsID == "" {
+		t.Fatalf("register did not return token/workspace: %v", body)
+	}
+
+	// Streaming needs a real connection; httptest.NewRecorder only shows the
+	// final body, so serve over TCP and read the response incrementally.
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/workspaces/"+wsID+"/chat", strings.NewReader(`{"question":"hi"}`))
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+
+	start := time.Now()
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("chat: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("chat status = %d, want 200", resp.StatusCode)
+	}
+
+	rd := bufio.NewReader(resp.Body)
+	first, err := rd.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read first line: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= holdBack {
+		t.Fatalf("first token arrived after %v (>= %v); the chat stream is being buffered", elapsed, holdBack)
+	}
+	if !strings.Contains(first, `"early"`) {
+		t.Fatalf("first line = %q, want the early token", first)
+	}
+	rest, err := io.ReadAll(rd)
+	if err != nil {
+		t.Fatalf("read rest: %v", err)
+	}
+	if !strings.Contains(string(rest), `"type":"done"`) {
+		t.Fatalf("stream missing done event; got %q", rest)
 	}
 }
 

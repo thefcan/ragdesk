@@ -51,6 +51,18 @@ func New(st *store.Store, rdb *redis.Client, iss *auth.Issuer, aiClient *ai.Clie
 	return s
 }
 
+// Request deadlines. chi's Timeout middleware only sets a context deadline and
+// never buffers the ResponseWriter, so streaming responses keep flushing; do
+// not replace it with http.TimeoutHandler, which buffers and breaks streaming.
+const (
+	// requestTimeout bounds every non-streaming request.
+	requestTimeout = 60 * time.Second
+	// chatTimeout bounds a chat request end-to-end. It must fit waking a slept
+	// free-tier AI service (~20-75s observed) plus a retry and the LLM
+	// generation itself, which the general budget does not.
+	chatTimeout = 180 * time.Second
+)
+
 func (s *Server) routes() {
 	r := s.router
 	r.Use(middleware.RequestID)
@@ -58,7 +70,6 @@ func (s *Server) routes() {
 	// X-Forwarded-For / X-Real-IP headers and is spoofable (chi GHSA advisories).
 	r.Use(middleware.Recoverer)
 	r.Use(s.metrics)
-	r.Use(middleware.Timeout(60 * time.Second))
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   s.origins,
 		AllowedMethods:   []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodOptions},
@@ -68,41 +79,53 @@ func (s *Server) routes() {
 	}))
 	r.Use(s.requestLogger)
 
-	r.Get("/healthz", s.handleHealth)
-	r.Get("/readyz", s.handleReady)
-	r.Get("/version", s.handleVersion)
-	// Prometheus scrape target (Go runtime, process and per-route HTTP metrics).
-	r.Handle("/metrics", promhttp.Handler())
-	// Interactive API reference (Swagger UI) + the raw OpenAPI spec.
-	r.Get("/docs", s.handleDocs)
-	r.Get("/openapi.yaml", s.handleOpenAPISpec)
+	// Everything except the streaming chat shares the general deadline. The
+	// Stripe webhook in particular must answer fast, so it stays here.
+	r.Group(func(r chi.Router) {
+		r.Use(middleware.Timeout(requestTimeout))
 
-	// Stripe webhook: public (Stripe signs the payload) and verified inside.
-	r.Post("/billing/webhook", s.handleStripeWebhook)
+		r.Get("/healthz", s.handleHealth)
+		r.Get("/readyz", s.handleReady)
+		r.Get("/version", s.handleVersion)
+		// Prometheus scrape target (Go runtime, process and per-route HTTP metrics).
+		r.Handle("/metrics", promhttp.Handler())
+		// Interactive API reference (Swagger UI) + the raw OpenAPI spec.
+		r.Get("/docs", s.handleDocs)
+		r.Get("/openapi.yaml", s.handleOpenAPISpec)
 
-	r.Route("/auth", func(r chi.Router) {
-		r.Use(s.rateLimit(10, time.Minute))
-		r.Post("/register", s.handleRegister)
-		r.Post("/login", s.handleLogin)
+		// Stripe webhook: public (Stripe signs the payload) and verified inside.
+		r.Post("/billing/webhook", s.handleStripeWebhook)
+
+		r.Route("/auth", func(r chi.Router) {
+			r.Use(s.rateLimit(10, time.Minute))
+			r.Post("/register", s.handleRegister)
+			r.Post("/login", s.handleLogin)
+		})
+
+		r.Group(func(r chi.Router) {
+			r.Use(s.requireAuth)
+			r.Get("/workspaces", s.handleListWorkspaces)
+			r.Post("/workspaces", s.handleCreateWorkspace)
+			r.Get("/workspaces/{id}", s.handleGetWorkspace)
+			r.Get("/workspaces/{id}/members", s.handleListMembers)
+			r.Post("/workspaces/{id}/members", s.handleAddMember)
+			r.Get("/workspaces/{id}/documents", s.handleListDocuments)
+			r.Post("/workspaces/{id}/documents", s.handleCreateDocument)
+			r.Post("/workspaces/{id}/documents/{docId}/reingest", s.handleReingestDocument)
+			r.Delete("/workspaces/{id}/documents/{docId}", s.handleDeleteDocument)
+			r.Get("/workspaces/{id}/billing", s.handleGetBilling)
+			r.Post("/workspaces/{id}/billing/checkout", s.handleCheckout)
+			r.Post("/workspaces/{id}/billing/portal", s.handlePortal)
+			r.Post("/workspaces/{id}/billing/dev-confirm", s.handleDevConfirm)
+			r.Post("/workspaces/{id}/billing/dev-cancel", s.handleDevCancel)
+		})
 	})
 
+	// The chat stream gets its own, longer deadline (see chatTimeout).
 	r.Group(func(r chi.Router) {
+		r.Use(middleware.Timeout(chatTimeout))
 		r.Use(s.requireAuth)
-		r.Get("/workspaces", s.handleListWorkspaces)
-		r.Post("/workspaces", s.handleCreateWorkspace)
-		r.Get("/workspaces/{id}", s.handleGetWorkspace)
-		r.Get("/workspaces/{id}/members", s.handleListMembers)
-		r.Post("/workspaces/{id}/members", s.handleAddMember)
-		r.Get("/workspaces/{id}/documents", s.handleListDocuments)
-		r.Post("/workspaces/{id}/documents", s.handleCreateDocument)
-		r.Post("/workspaces/{id}/documents/{docId}/reingest", s.handleReingestDocument)
-		r.Delete("/workspaces/{id}/documents/{docId}", s.handleDeleteDocument)
 		r.With(s.userRateLimit(20, time.Minute)).Post("/workspaces/{id}/chat", s.handleChat)
-		r.Get("/workspaces/{id}/billing", s.handleGetBilling)
-		r.Post("/workspaces/{id}/billing/checkout", s.handleCheckout)
-		r.Post("/workspaces/{id}/billing/portal", s.handlePortal)
-		r.Post("/workspaces/{id}/billing/dev-confirm", s.handleDevConfirm)
-		r.Post("/workspaces/{id}/billing/dev-cancel", s.handleDevCancel)
 	})
 }
 
