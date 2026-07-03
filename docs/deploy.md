@@ -51,6 +51,24 @@ web app — all on Render's free tier.
 > Render's free Postgres is time-limited and free services sleep when idle —
 > fine for a demo. For always-on, bump the relevant plans.
 
+## Cold starts
+
+Free services spin down after ~15 minutes idle, and a POST against a slept
+service fails instantly with 502 from Render's proxy **without waking it** —
+only a plain GET does. The api handles this itself: on a transient gateway
+failure it wakes the AI service with `GET /healthz`, retries, and streams a
+`{"type":"status","content":"waking"}` event so the UI can say what is
+happening. Expect the **first message after idle to take ~30–90 s**; everything
+after that is instant. Wake behavior is observable at `/metrics` via
+`ragdesk_ai_wakes_total`, `ragdesk_ai_retries_total` and
+`ragdesk_ai_upstream_errors_total`.
+
+A keep-warm cron was considered and deliberately skipped: pinging the AI
+service around the clock (~730 instance-hours/month) would consume Render's
+~750 free hours on its own and suspend the whole stack before month-end — a
+strictly worse failure than a one-minute cold start. Revisit only as a
+business-hours ping if the UX ever demands it.
+
 ## Real LLM answers
 
 The Blueprint defaults to the deterministic **`fake`** providers so it runs at
