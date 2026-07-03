@@ -282,7 +282,6 @@ func TestChatStreamIsNotBuffered(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 
-	start := time.Now()
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("chat: %v", err)
@@ -297,9 +296,7 @@ func TestChatStreamIsNotBuffered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read first line: %v", err)
 	}
-	if elapsed := time.Since(start); elapsed >= holdBack {
-		t.Fatalf("first token arrived after %v (>= %v); the chat stream is being buffered", elapsed, holdBack)
-	}
+	firstAt := time.Now()
 	if !strings.Contains(first, `"early"`) {
 		t.Fatalf("first line = %q, want the early token", first)
 	}
@@ -309,6 +306,13 @@ func TestChatStreamIsNotBuffered(t *testing.T) {
 	}
 	if !strings.Contains(string(rest), `"type":"done"`) {
 		t.Fatalf("stream missing done event; got %q", rest)
+	}
+	// Measure the gap BETWEEN the two lines, not from the request start:
+	// pre-handler latency (e.g. the rate limiter dialing an absent Redis in
+	// CI) must not count. Streamed, the gap tracks the server's holdBack;
+	// buffered, both lines arrive together and the gap collapses to ~0.
+	if gap := time.Since(firstAt); gap < holdBack/2 {
+		t.Fatalf("done arrived only %v after the first token (want >= %v); the chat stream is being buffered", gap, holdBack/2)
 	}
 }
 
