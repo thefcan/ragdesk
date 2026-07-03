@@ -15,15 +15,18 @@ import (
 func newTestClient(url string) *Client {
 	c := NewClient(url, "")
 	c.Backoff = time.Millisecond
+	c.wakePoll = time.Millisecond
 	return c
 }
 
 // mockAI is a scriptable AI service: chatStatus[i] is the status for the i-th
-// POST /chat (0 or missing means stream a canned answer); same for ingest.
+// POST /chat (0 or missing means stream a canned answer); same for ingest and
+// for /healthz wake probes.
 type mockAI struct {
 	t            *testing.T
 	chatStatus   []int
 	ingestStatus []int
+	healthStatus []int
 	chatCalls    atomic.Int32
 	ingestCalls  atomic.Int32
 	healthCalls  atomic.Int32
@@ -33,7 +36,11 @@ func (m *mockAI) server() *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/healthz":
-			m.healthCalls.Add(1)
+			n := int(m.healthCalls.Add(1))
+			if n <= len(m.healthStatus) && m.healthStatus[n-1] != 0 {
+				w.WriteHeader(m.healthStatus[n-1])
+				return
+			}
 			w.WriteHeader(http.StatusOK)
 		case "/chat":
 			n := int(m.chatCalls.Add(1))
@@ -86,6 +93,38 @@ func TestChatWakesAndRetriesAfter502(t *testing.T) {
 	}
 	if got := m.healthCalls.Load(); got != 1 {
 		t.Fatalf("healthz calls = %d, want 1", got)
+	}
+}
+
+// TestChatPollsHealthUntilAwakeBeforeRetry mirrors the live failure mode: the
+// edge answers wake probes with instant 502s at first (nothing is held), so
+// the client must keep probing on fresh connections until /healthz really
+// answers 200, and only then retry the chat request.
+func TestChatPollsHealthUntilAwakeBeforeRetry(t *testing.T) {
+	m := &mockAI{
+		t:            t,
+		chatStatus:   []int{http.StatusBadGateway},
+		healthStatus: []int{http.StatusBadGateway, http.StatusServiceUnavailable}, // third probe answers 200
+	}
+	srv := m.server()
+	defer srv.Close()
+
+	rec := httptest.NewRecorder()
+	if err := newTestClient(srv.URL).Chat(context.Background(), "ws", "q", nil, rec); err != nil {
+		t.Fatalf("chat: %v", err)
+	}
+	out := rec.Body.String()
+	if !strings.HasPrefix(out, `{"type":"status","content":"waking"}`) {
+		t.Fatalf("stream must start with the waking status; got %q", out)
+	}
+	if !strings.Contains(out, `"type":"done"`) || strings.Contains(out, `"type":"error"`) {
+		t.Fatalf("want a clean answer after the wake; got %q", out)
+	}
+	if got := m.healthCalls.Load(); got != 3 {
+		t.Fatalf("healthz probes = %d, want 3 (poll until 200)", got)
+	}
+	if got := m.chatCalls.Load(); got != 2 {
+		t.Fatalf("chat POSTs = %d, want 2 (retry only after the service woke)", got)
 	}
 }
 

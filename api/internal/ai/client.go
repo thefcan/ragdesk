@@ -21,10 +21,13 @@ var ErrUnavailable = errors.New("ai service unavailable")
 const (
 	// maxAttempts bounds how often a single logical request is tried.
 	maxAttempts = 3
-	// wakeTimeout bounds the health-check GET that wakes a slept service.
-	// Render holds that GET until the instance is up: ~20-30s observed,
-	// allow for a slow worst case.
-	wakeTimeout = 75 * time.Second
+	// wakeProbeTimeout bounds a single wake probe. The platform edge holds
+	// the GET until the instance is up (~20-30s observed); allow a slow
+	// worst case.
+	wakeProbeTimeout = 75 * time.Second
+	// wakeBudget bounds the whole wake-and-wait loop, so an ingest worker
+	// context without a deadline cannot poll forever.
+	wakeBudget = 90 * time.Second
 )
 
 // Client calls the ragdesk AI service.
@@ -34,24 +37,37 @@ type Client struct {
 	http    *http.Client
 	stream  *http.Client
 	wake    *http.Client
+	// base is the pooled transport behind http and stream; its idle
+	// connections are dropped before a retry (see dropIdleConns).
+	base *http.Transport
 
 	// Backoff is the wait before the final retry attempt. Overridable in tests.
 	Backoff time.Duration
+	// wakePoll is the wait between wake probes when the edge answers
+	// immediately instead of holding the probe. Shortened by tests.
+	wakePoll time.Duration
 }
 
 // NewClient returns a Client targeting the AI service base URL. token is sent as
 // a shared internal secret so the AI service can reject foreign callers.
 func NewClient(baseURL, token string) *Client {
-	// otelhttp transport propagates trace context to the AI service (no-op
+	// otelhttp transports propagate trace context to the AI service (no-op
 	// unless tracing is configured).
-	transport := otelhttp.NewTransport(http.DefaultTransport)
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	transport := otelhttp.NewTransport(base)
+	// Wake probes must dial fresh: a keep-alive connection pooled before the
+	// service slept keeps failing instantly without ever waking it.
+	wakeBase := base.Clone()
+	wakeBase.DisableKeepAlives = true
 	return &Client{
-		baseURL: baseURL,
-		token:   token,
-		http:    &http.Client{Timeout: 120 * time.Second, Transport: transport},
-		stream:  &http.Client{Transport: transport}, // no timeout; the request context governs streaming
-		wake:    &http.Client{Timeout: wakeTimeout, Transport: transport},
-		Backoff: 2 * time.Second,
+		baseURL:  baseURL,
+		token:    token,
+		http:     &http.Client{Timeout: 120 * time.Second, Transport: transport},
+		stream:   &http.Client{Transport: transport}, // no timeout; the request context governs streaming
+		wake:     &http.Client{Timeout: wakeProbeTimeout, Transport: otelhttp.NewTransport(wakeBase)},
+		base:     base,
+		Backoff:  2 * time.Second,
+		wakePoll: 3 * time.Second,
 	}
 }
 
@@ -86,22 +102,46 @@ func drain(resp *http.Response) {
 	_ = resp.Body.Close()
 }
 
-// wakeService issues the GET that makes the platform start a slept instance.
-// POSTs against a slept Render free-tier service fail instantly with 502 and
-// do NOT wake it; a plain GET does, and is held until the instance is up.
-// Failures are non-fatal: the retry outcome is authoritative.
-func (c *Client) wakeService(ctx context.Context) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/healthz", nil)
-	if err != nil {
-		return
+// dropIdleConns evicts pooled keep-alive connections. A connection pooled
+// before the service slept keeps producing instant 502s from the platform
+// proxy without waking anything — retries must dial fresh.
+func (c *Client) dropIdleConns() {
+	if c.base != nil {
+		c.base.CloseIdleConnections()
 	}
-	resp, err := c.wake.Do(req)
-	if err != nil {
-		aiWakes.WithLabelValues("error").Inc()
-		return
+}
+
+// wakeAndWait wakes a slept instance and waits until it actually answers.
+// Requests against a slept Render free-tier service fail instantly with 502
+// and do NOT wake it; a GET on a fresh connection does — the edge either
+// holds it until the instance is up or answers 502 immediately, in which
+// case we poll until /healthz returns 200 or the budget runs out. Failure is
+// non-fatal: the retry outcome is authoritative.
+func (c *Client) wakeAndWait(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, wakeBudget)
+	defer cancel()
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/healthz", nil)
+		if err != nil {
+			aiWakes.WithLabelValues("error").Inc()
+			return
+		}
+		resp, err := c.wake.Do(req)
+		if err == nil {
+			awake := resp.StatusCode == http.StatusOK
+			drain(resp)
+			if awake {
+				aiWakes.WithLabelValues("ok").Inc()
+				return
+			}
+		}
+		select {
+		case <-time.After(c.wakePoll):
+		case <-ctx.Done():
+			aiWakes.WithLabelValues("timeout").Inc()
+			return
+		}
 	}
-	drain(resp)
-	aiWakes.WithLabelValues("ok").Inc()
 }
 
 // doWithWake performs a request, waking the AI service and retrying on
@@ -141,7 +181,8 @@ func (c *Client) doWithWake(ctx context.Context, hc *http.Client, endpoint strin
 			if onWake != nil {
 				onWake()
 			}
-			c.wakeService(ctx)
+			c.dropIdleConns()
+			c.wakeAndWait(ctx)
 			continue
 		}
 		select {

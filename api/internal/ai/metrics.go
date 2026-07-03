@@ -15,7 +15,7 @@ var (
 
 	aiWakes = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "ragdesk_ai_wakes_total",
-		Help: "Wake-up health checks issued to a slept AI service, by outcome.",
+		Help: "Wake-and-wait attempts against a slept AI service, by outcome (ok, timeout, error).",
 	}, []string{"outcome"})
 
 	aiRetries = promauto.NewCounterVec(prometheus.CounterOpts{
