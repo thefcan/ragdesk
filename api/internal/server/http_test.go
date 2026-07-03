@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -54,6 +55,16 @@ func newTestServerAndPool(t *testing.T, aiURL string) (http.Handler, *pgxpool.Po
 
 	rdb := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
 	t.Cleanup(func() { _ = rdb.Close() })
+	// Rate-limit counters live in Redis and are keyed by path+IP, which every
+	// httptest request shares — clear them so one test's auth requests cannot
+	// 429 the next test's registration.
+	iter := rdb.Scan(context.Background(), 0, "rl:*", 0).Iterator()
+	for iter.Next(context.Background()) {
+		_ = rdb.Del(context.Background(), iter.Val()).Err()
+	}
+	if err := iter.Err(); err != nil {
+		t.Fatalf("clear rate-limit keys: %v", err)
+	}
 	iss := auth.NewIssuer("test-secret", time.Hour)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	h := server.New(st, rdb, iss, ai.NewClient(aiURL, ""), billing.Noop{}, []string{"*"}, "http://localhost:3000", log).Handler()
@@ -348,6 +359,78 @@ func TestChatForwardsSanitizedHistory(t *testing.T) {
 		}
 	default:
 		t.Fatal("AI service was not called")
+	}
+}
+
+// TestChatWakesSleepingAIAndMetersOnce drives the full router against an AI
+// service whose first response is the instant 502 a sleeping free-tier
+// instance produces: the api must wake it (GET /healthz), retry, stream the
+// answer — and meter the message exactly once despite the internal retry.
+func TestChatWakesSleepingAIAndMetersOnce(t *testing.T) {
+	var chatCalls, healthCalls int32
+	aiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			atomic.AddInt32(&healthCalls, 1)
+			w.WriteHeader(http.StatusOK)
+		case "/chat":
+			if atomic.AddInt32(&chatCalls, 1) == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = io.WriteString(w, `{"type":"sources","sources":[]}`+"\n")
+			_, _ = io.WriteString(w, `{"type":"token","content":"Hello"}`+"\n")
+			_, _ = io.WriteString(w, `{"type":"done"}`+"\n")
+		}
+	}))
+	defer aiSrv.Close()
+
+	h, pool := newTestServerAndPool(t, aiSrv.URL)
+	_, body := doJSON(t, h, http.MethodPost, "/auth/register", "", map[string]any{
+		"email": "alice@example.com", "password": "supersecret",
+	})
+	token, _ := body["token"].(string)
+	ws, _ := body["workspace"].(map[string]any)
+	wsID, _ := ws["id"].(string)
+	if token == "" || wsID == "" {
+		t.Fatalf("register did not return token/workspace: %v", body)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/workspaces/"+wsID+"/chat", strings.NewReader(`{"question":"hi"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("chat status = %d, want 200", rec.Code)
+	}
+	out := rec.Body.String()
+	for _, want := range []string{`{"type":"status","content":"waking"}`, `"content":"Hello"`, `"type":"done"`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stream missing %s; got %s", want, out)
+		}
+	}
+	if strings.Contains(out, `"type":"error"`) {
+		t.Fatalf("unexpected error event: %s", out)
+	}
+	if got := atomic.LoadInt32(&chatCalls); got != 2 {
+		t.Fatalf("AI /chat calls = %d, want 2 (fail, then retry after wake)", got)
+	}
+	if got := atomic.LoadInt32(&healthCalls); got != 1 {
+		t.Fatalf("AI /healthz calls = %d, want 1", got)
+	}
+
+	// The internal retry must not double-meter the message.
+	var count int
+	err := pool.QueryRow(context.Background(),
+		`SELECT count FROM usage_counters WHERE workspace_id = $1 AND metric = 'chat_messages'`, wsID).Scan(&count)
+	if err != nil {
+		t.Fatalf("usage query: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("chat_messages usage = %d, want exactly 1", count)
 	}
 }
 

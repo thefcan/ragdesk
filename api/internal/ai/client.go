@@ -14,12 +14,29 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
+// ErrUnavailable reports that the AI service stayed unreachable after waking
+// and retrying (e.g. a free-tier cold start that never came up in time).
+var ErrUnavailable = errors.New("ai service unavailable")
+
+const (
+	// maxAttempts bounds how often a single logical request is tried.
+	maxAttempts = 3
+	// wakeTimeout bounds the health-check GET that wakes a slept service.
+	// Render holds that GET until the instance is up: ~20-30s observed,
+	// allow for a slow worst case.
+	wakeTimeout = 75 * time.Second
+)
+
 // Client calls the ragdesk AI service.
 type Client struct {
 	baseURL string
 	token   string
 	http    *http.Client
 	stream  *http.Client
+	wake    *http.Client
+
+	// Backoff is the wait before the final retry attempt. Overridable in tests.
+	Backoff time.Duration
 }
 
 // NewClient returns a Client targeting the AI service base URL. token is sent as
@@ -33,6 +50,8 @@ func NewClient(baseURL, token string) *Client {
 		token:   token,
 		http:    &http.Client{Timeout: 120 * time.Second, Transport: transport},
 		stream:  &http.Client{Transport: transport}, // no timeout; the request context governs streaming
+		wake:    &http.Client{Timeout: wakeTimeout, Transport: transport},
+		Backoff: 2 * time.Second,
 	}
 }
 
@@ -52,6 +71,88 @@ func (c *Client) newRequest(ctx context.Context, path string, payload any) (*htt
 	return req, nil
 }
 
+// transientStatus reports whether a status came from the hosting platform's
+// gateway rather than the AI app itself. Render's hibernation proxy answers
+// 502/503/504 for a slept service; the AI app never emits these (its own
+// failures are 401/422/500 and must surface immediately, not be retried).
+func transientStatus(code int) bool {
+	return code == http.StatusBadGateway || code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout
+}
+
+// drain discards a little of the body and closes it so the connection can be
+// reused by the transport.
+func drain(resp *http.Response) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	_ = resp.Body.Close()
+}
+
+// wakeService issues the GET that makes the platform start a slept instance.
+// POSTs against a slept Render free-tier service fail instantly with 502 and
+// do NOT wake it; a plain GET does, and is held until the instance is up.
+// Failures are non-fatal: the retry outcome is authoritative.
+func (c *Client) wakeService(ctx context.Context) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/healthz", nil)
+	if err != nil {
+		return
+	}
+	resp, err := c.wake.Do(req)
+	if err != nil {
+		aiWakes.WithLabelValues("error").Inc()
+		return
+	}
+	drain(resp)
+	aiWakes.WithLabelValues("ok").Inc()
+}
+
+// doWithWake performs a request, waking the AI service and retrying on
+// transient gateway failures: after the first failure it wakes the service
+// (calling onWake first, if set), after the second it backs off briefly. A
+// response with a non-transient status is returned as-is for the caller to
+// judge. Callers must not retry once they have consumed the response body.
+func (c *Client) doWithWake(ctx context.Context, hc *http.Client, endpoint string, build func() (*http.Request, error), onWake func()) (*http.Response, error) {
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if attempt > 1 {
+			aiRetries.WithLabelValues(endpoint).Inc()
+		}
+		req, err := build()
+		if err != nil {
+			return nil, err
+		}
+		resp, err := hc.Do(req)
+		switch {
+		case err != nil && ctx.Err() != nil:
+			// Cancelled or out of time: not transient, and waking is pointless.
+			return nil, err
+		case err != nil:
+			lastErr = err
+		case transientStatus(resp.StatusCode):
+			drain(resp)
+			lastErr = fmt.Errorf("upstream status %d", resp.StatusCode)
+		default:
+			return resp, nil
+		}
+
+		aiUpstreamErrors.WithLabelValues(endpoint).Inc()
+		if attempt == maxAttempts {
+			break
+		}
+		if attempt == 1 {
+			if onWake != nil {
+				onWake()
+			}
+			c.wakeService(ctx)
+			continue
+		}
+		select {
+		case <-time.After(c.Backoff):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return nil, fmt.Errorf("%w after %d attempts: %v", ErrUnavailable, maxAttempts, lastErr)
+}
+
 type ingestRequest struct {
 	DocumentID  string `json:"document_id"`
 	WorkspaceID string `json:"workspace_id"`
@@ -64,17 +165,17 @@ type ingestResponse struct {
 
 // Ingest asks the AI service to chunk, embed and store a document.
 func (c *Client) Ingest(ctx context.Context, documentID, workspaceID, text string) (int, error) {
-	req, err := c.newRequest(ctx, "/ingest", ingestRequest{DocumentID: documentID, WorkspaceID: workspaceID, Text: text})
-	if err != nil {
-		return 0, err
+	build := func() (*http.Request, error) {
+		return c.newRequest(ctx, "/ingest", ingestRequest{DocumentID: documentID, WorkspaceID: workspaceID, Text: text})
 	}
-	resp, err := c.http.Do(req)
+	resp, err := c.doWithWake(ctx, c.http, "ingest", build, nil)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("ai ingest: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("ai ingest: unexpected status %d", resp.StatusCode)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return 0, fmt.Errorf("ai ingest: unexpected status %d: %s", resp.StatusCode, bytes.TrimSpace(body))
 	}
 	var out ingestResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
@@ -96,32 +197,56 @@ type chatRequest struct {
 	History     []ChatTurn `json:"history,omitempty"`
 }
 
+// streamEvent is one NDJSON line emitted by the api itself (the AI service's
+// own events are proxied through verbatim).
+type streamEvent struct {
+	Type      string `json:"type"`
+	Content   string `json:"content,omitempty"`
+	Retryable bool   `json:"retryable,omitempty"`
+}
+
 // Chat streams a RAG answer from the AI service straight through to w (NDJSON).
-// history carries prior turns for follow-up context. On an upstream failure it
-// emits an error event so the client always receives a well-formed stream.
+// history carries prior turns for follow-up context. A slept AI service is
+// woken and the request retried; the client is kept informed with a
+// {"type":"status","content":"waking"} event, and every failure ends the
+// stream with a well-formed error event.
 func (c *Client) Chat(ctx context.Context, workspaceID, question string, history []ChatTurn, w http.ResponseWriter) error {
 	flusher, _ := w.(http.Flusher)
-	emitError := func() {
-		_, _ = io.WriteString(w, `{"type":"error","content":"the assistant is unavailable"}`+"\n")
+	emit := func(ev streamEvent) {
+		b, err := json.Marshal(ev)
+		if err != nil {
+			return
+		}
+		_, _ = w.Write(append(b, '\n'))
 		if flusher != nil {
 			flusher.Flush()
 		}
 	}
 
-	req, err := c.newRequest(ctx, "/chat", chatRequest{WorkspaceID: workspaceID, Question: question, History: history})
-	if err != nil {
-		emitError()
-		return err
+	build := func() (*http.Request, error) {
+		return c.newRequest(ctx, "/chat", chatRequest{WorkspaceID: workspaceID, Question: question, History: history})
 	}
-	resp, err := c.stream.Do(req)
+	// Emitted only when a wake actually happens, so warm-path streams stay
+	// byte-identical; it also puts an early byte on the wire while the wake
+	// GET holds the request for up to ~75s.
+	onWake := func() {
+		emit(streamEvent{Type: "status", Content: "waking"})
+	}
+
+	resp, err := c.doWithWake(ctx, c.stream, "chat", build, onWake)
 	if err != nil {
-		emitError()
-		return err
+		if errors.Is(err, ErrUnavailable) {
+			emit(streamEvent{Type: "error", Content: "the assistant is waking up and did not respond in time; please retry", Retryable: true})
+		} else {
+			emit(streamEvent{Type: "error", Content: "the assistant is unavailable"})
+		}
+		return fmt.Errorf("ai chat: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		emitError()
-		return fmt.Errorf("ai chat: unexpected status %d", resp.StatusCode)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		emit(streamEvent{Type: "error", Content: "the assistant is unavailable"})
+		return fmt.Errorf("ai chat: unexpected status %d: %s", resp.StatusCode, bytes.TrimSpace(body))
 	}
 
 	buf := make([]byte, 4096)
@@ -139,7 +264,11 @@ func (c *Client) Chat(ctx context.Context, workspaceID, question string, history
 			return nil
 		}
 		if rerr != nil {
-			return rerr
+			// The upstream died mid-answer. Never retry here — part of the
+			// answer is already out — but tell the client instead of silently
+			// truncating. (A no-op if the reader itself disconnected.)
+			emit(streamEvent{Type: "error", Content: "the answer was interrupted; please retry", Retryable: true})
+			return fmt.Errorf("ai chat: stream interrupted: %w", rerr)
 		}
 	}
 }

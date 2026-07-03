@@ -169,7 +169,11 @@ paths:
       description: >-
         Streams newline-delimited JSON. The first line is a `sources` event;
         each following `token` event carries a `content` fragment that
-        concatenates into the answer.
+        concatenates into the answer, ending with a `done` event. While a
+        slept AI service is being woken (free-tier cold start) a `status`
+        event with `content: "waking"` may arrive first. On failure the
+        stream ends with an `error` event whose optional `retryable: true`
+        invites the client to resend the question.
       parameters: [{ $ref: "#/components/parameters/WorkspaceId" }]
       requestBody:
         required: true
