@@ -57,14 +57,14 @@ func newTestServerAndPool(t *testing.T, aiURL string) (http.Handler, *pgxpool.Po
 	t.Cleanup(func() { _ = rdb.Close() })
 	// Rate-limit counters live in Redis and are keyed by path+IP, which every
 	// httptest request shares — clear them so one test's auth requests cannot
-	// 429 the next test's registration.
+	// 429 the next test's registration. Fail open like the limiter itself:
+	// without a Redis (CI runs none) nothing is counted, so nothing needs
+	// clearing.
 	iter := rdb.Scan(context.Background(), 0, "rl:*", 0).Iterator()
 	for iter.Next(context.Background()) {
 		_ = rdb.Del(context.Background(), iter.Val()).Err()
 	}
-	if err := iter.Err(); err != nil {
-		t.Fatalf("clear rate-limit keys: %v", err)
-	}
+	_ = iter.Err()
 	iss := auth.NewIssuer("test-secret", time.Hour)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	h := server.New(st, rdb, iss, ai.NewClient(aiURL, ""), billing.Noop{}, []string{"*"}, "http://localhost:3000", log).Handler()
