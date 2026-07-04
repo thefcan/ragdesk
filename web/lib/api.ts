@@ -246,6 +246,39 @@ export function revokeWidgetKey(token: string, workspaceId: string, keyId: strin
   }).then(handle<Record<string, never>>);
 }
 
+export type APIKey = {
+  id: string;
+  workspace_id: string;
+  key?: string; // full secret — present only in the creation response
+  key_prefix: string;
+  name: string;
+  scopes: string[];
+  created_at: string;
+  last_used_at?: string | null;
+  revoked_at?: string | null;
+};
+
+export function listAPIKeys(token: string, workspaceId: string) {
+  return fetch(`${API_URL}/workspaces/${workspaceId}/api-keys`, {
+    headers: headers(token),
+  }).then(handle<{ api_keys: APIKey[] }>);
+}
+
+export function createAPIKey(token: string, workspaceId: string, name: string, scopes: string[]) {
+  return fetch(`${API_URL}/workspaces/${workspaceId}/api-keys`, {
+    method: "POST",
+    headers: headers(token),
+    body: JSON.stringify({ name, scopes }),
+  }).then(handle<APIKey>);
+}
+
+export function revokeAPIKey(token: string, workspaceId: string, keyId: string) {
+  return fetch(`${API_URL}/workspaces/${workspaceId}/api-keys/${keyId}/revoke`, {
+    method: "POST",
+    headers: headers(token),
+  }).then(handle<Record<string, never>>);
+}
+
 type ChatHandlers = {
   // Which conversation this exchange belongs to (a new one is created
   // server-side when the request carries no conversation_id).
