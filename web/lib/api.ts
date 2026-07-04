@@ -330,7 +330,13 @@ export async function chat(
     buffer = lines.pop() ?? "";
     for (const line of lines) {
       if (!line.trim()) continue;
-      const event = JSON.parse(line) as {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        continue; // never let one malformed line kill the whole answer
+      }
+      const event = parsed as {
         type: string;
         conversation_id?: string;
         sources?: Source[];
