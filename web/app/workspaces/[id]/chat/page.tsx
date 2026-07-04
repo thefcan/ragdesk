@@ -1,11 +1,20 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { chat, wakeAI, ApiError, type Source, type ChatTurn } from "@/lib/api";
+import {
+  chat,
+  wakeAI,
+  listConversations,
+  getConversation,
+  deleteConversation,
+  ApiError,
+  type Source,
+  type Conversation,
+} from "@/lib/api";
 import { getToken, clearToken } from "@/lib/auth";
 
 type Message = {
@@ -42,17 +51,77 @@ export default function ChatPage() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
+  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
 
   const threadRef = useRef<HTMLDivElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
+  const bootRef = useRef(false);
 
-  // Start waking the (possibly slept) AI service the moment the page opens —
-  // only a browser-originated request can wake it, and by the time the first
-  // question is sent it is usually already up.
+  // Reflect the open thread in the URL so a refresh (or a shared link)
+  // returns to it.
+  function setURLConversation(id: string | null) {
+    const url = new URL(window.location.href);
+    if (id) url.searchParams.set("c", id);
+    else url.searchParams.delete("c");
+    window.history.replaceState(null, "", url.toString());
+  }
+
+  const refreshConversations = useCallback(async () => {
+    const token = getToken();
+    if (!token) return;
+    try {
+      const data = await listConversations(token, workspaceId);
+      setConversations(data.conversations);
+    } catch {
+      // The sidebar is auxiliary; chatting must keep working without it.
+    }
+  }, [workspaceId]);
+
+  const openConversation = useCallback(
+    async (id: string) => {
+      const token = getToken();
+      if (!token) return;
+      try {
+        const data = await getConversation(token, workspaceId, id);
+        setConversationId(id);
+        setURLConversation(id);
+        setMessages(
+          data.messages.map((m) => ({
+            role: m.role,
+            content: m.content,
+            sources: m.sources ?? undefined,
+          })),
+        );
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          clearToken();
+          router.push("/login");
+          return;
+        }
+        // Gone or foreign: fall back to a fresh thread.
+        setConversationId(null);
+        setURLConversation(null);
+        setMessages([]);
+        void refreshConversations();
+      }
+    },
+    [workspaceId, router, refreshConversations],
+  );
+
+  // On first open: start waking the (possibly slept) AI service — only a
+  // browser-originated request can wake it, and by the time the first
+  // question is sent it is usually already up — then load the thread list
+  // and resume the conversation from the URL, if any.
   useEffect(() => {
+    if (bootRef.current) return;
+    bootRef.current = true;
     wakeAI();
-  }, []);
+    void refreshConversations();
+    const fromURL = new URLSearchParams(window.location.search).get("c");
+    if (fromURL) void openConversation(fromURL);
+  }, [refreshConversations, openConversation]);
 
   // Stick to the bottom while new tokens stream in — unless the user has
   // scrolled up to re-read, in which case leave them where they are.
@@ -78,7 +147,9 @@ export default function ChatPage() {
   }
 
   // run streams one answer into the (already appended) last assistant bubble.
-  async function run(q: string, history: ChatTurn[]) {
+  // Follow-up context is rebuilt server-side from the conversation, so the
+  // client only names the thread it is in.
+  async function run(q: string, convID: string | null) {
     const token = getToken();
     if (!token) return;
     wakeAI(); // the tab may have idled long enough for the service to sleep again
@@ -89,6 +160,10 @@ export default function ChatPage() {
         workspaceId,
         q,
         {
+          onMeta: (id) => {
+            setConversationId(id);
+            setURLConversation(id);
+          },
           onStatus: (st) => {
             if (st === "waking") patchLast((m) => ({ ...m, waking: true }));
           },
@@ -97,7 +172,7 @@ export default function ChatPage() {
           onError: (msg, retryable) =>
             patchLast((m) => ({ ...m, error: msg, retryable, waking: false })),
         },
-        history,
+        convID ?? undefined,
       );
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -116,17 +191,13 @@ export default function ChatPage() {
       }));
     } finally {
       setStreaming(false);
+      void refreshConversations(); // titles and ordering follow activity
     }
   }
 
   async function send(raw: string) {
     const q = raw.trim();
     if (!q || streaming || !getToken()) return;
-
-    // Prior turns become follow-up context (skip empties and failed answers).
-    const history: ChatTurn[] = messages
-      .filter((m) => m.content.trim() && !m.error)
-      .map((m) => ({ role: m.role, content: m.content }));
 
     setMessages((prev) => [
       ...prev,
@@ -135,7 +206,7 @@ export default function ChatPage() {
     ]);
     setInput("");
     if (taRef.current) taRef.current.style.height = "auto";
-    await run(q, history);
+    await run(q, conversationId);
   }
 
   // retry resends the last question into the same bubble. It issues a fresh
@@ -144,12 +215,8 @@ export default function ChatPage() {
     if (streaming || messages.length < 2) return;
     const question = messages[messages.length - 2];
     if (question.role !== "user") return;
-    const history: ChatTurn[] = messages
-      .slice(0, -2)
-      .filter((m) => m.content.trim() && !m.error)
-      .map((m) => ({ role: m.role, content: m.content }));
     patchLast(() => ({ role: "assistant", content: "" }));
-    await run(question.content, history);
+    await run(question.content, conversationId);
   }
 
   function onSubmit(e: React.FormEvent<HTMLFormElement>) {
@@ -165,10 +232,24 @@ export default function ChatPage() {
   }
 
   function newChat() {
+    setConversationId(null);
+    setURLConversation(null);
     setMessages([]);
     setInput("");
     if (taRef.current) taRef.current.style.height = "auto";
     taRef.current?.focus();
+  }
+
+  async function removeConversation(id: string) {
+    const token = getToken();
+    if (!token) return;
+    try {
+      await deleteConversation(token, workspaceId, id);
+    } catch {
+      return; // keep the entry; a refresh will reconcile
+    }
+    setConversations((prev) => prev.filter((c) => c.id !== id));
+    if (conversationId === id) newChat();
   }
 
   function onLogout() {
@@ -177,8 +258,54 @@ export default function ChatPage() {
   }
 
   return (
-    <div className="flex h-[100dvh] flex-col bg-slate-50">
-      <header className="shrink-0 border-b border-slate-200 bg-white">
+    <div className="flex h-[100dvh] bg-slate-50">
+      <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-200 bg-white md:flex">
+        <div className="p-3">
+          <button
+            onClick={newChat}
+            className="w-full rounded-lg bg-indigo-600 py-2 text-sm font-semibold text-white transition hover:bg-indigo-700"
+          >
+            New chat
+          </button>
+        </div>
+        <nav className="flex-1 space-y-0.5 overflow-y-auto px-2 pb-4">
+          {conversations.length === 0 ? (
+            <p className="px-2 pt-2 text-xs text-slate-400">
+              Your conversations will appear here.
+            </p>
+          ) : (
+            conversations.map((c) => (
+              <div
+                key={c.id}
+                className={`group flex items-center rounded-lg text-sm ${
+                  c.id === conversationId
+                    ? "bg-indigo-50 text-indigo-700"
+                    : "text-slate-700 hover:bg-slate-100"
+                }`}
+              >
+                <button
+                  onClick={() => void openConversation(c.id)}
+                  className="min-w-0 flex-1 truncate px-3 py-2 text-left"
+                  title={c.title}
+                >
+                  {c.title}
+                </button>
+                <button
+                  onClick={() => void removeConversation(c.id)}
+                  aria-label="Delete conversation"
+                  title="Delete conversation"
+                  className="mr-1 hidden h-6 w-6 shrink-0 items-center justify-center rounded text-slate-400 hover:bg-slate-200 hover:text-slate-700 group-hover:flex"
+                >
+                  ×
+                </button>
+              </div>
+            ))
+          )}
+        </nav>
+      </aside>
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="shrink-0 border-b border-slate-200 bg-white">
         <div className="mx-auto flex max-w-3xl items-center justify-between px-6 py-4">
           <div className="flex items-center gap-3">
             <Link
@@ -196,7 +323,7 @@ export default function ChatPage() {
             {messages.length > 0 && (
               <button
                 onClick={newChat}
-                className="rounded-lg px-3 py-1.5 text-sm font-medium text-slate-600 hover:bg-slate-100"
+                className="rounded-lg px-3 py-1.5 text-sm font-medium text-slate-600 hover:bg-slate-100 md:hidden"
               >
                 New chat
               </button>
@@ -267,6 +394,7 @@ export default function ChatPage() {
             Enter to send · Shift+Enter for a new line · answers are grounded in your documents
           </p>
         </form>
+      </div>
       </div>
     </div>
   );

@@ -173,9 +173,47 @@ export function devCancel(token: string, workspaceId: string) {
 }
 
 export type Source = { document_id: string; title: string; snippet: string };
-export type ChatTurn = { role: "user" | "assistant"; content: string };
+
+export type Conversation = {
+  id: string;
+  workspace_id: string;
+  title: string;
+  source: string;
+  created_at: string;
+  updated_at: string;
+};
+
+export type ConversationMessage = {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  sources?: Source[];
+  created_at: string;
+};
+
+export function listConversations(token: string, workspaceId: string) {
+  return fetch(`${API_URL}/workspaces/${workspaceId}/conversations`, {
+    headers: headers(token),
+  }).then(handle<{ conversations: Conversation[] }>);
+}
+
+export function getConversation(token: string, workspaceId: string, conversationId: string) {
+  return fetch(`${API_URL}/workspaces/${workspaceId}/conversations/${conversationId}`, {
+    headers: headers(token),
+  }).then(handle<{ conversation: Conversation; messages: ConversationMessage[] }>);
+}
+
+export function deleteConversation(token: string, workspaceId: string, conversationId: string) {
+  return fetch(`${API_URL}/workspaces/${workspaceId}/conversations/${conversationId}`, {
+    method: "DELETE",
+    headers: headers(token),
+  }).then(handle<Record<string, never>>);
+}
 
 type ChatHandlers = {
+  // Which conversation this exchange belongs to (a new one is created
+  // server-side when the request carries no conversation_id).
+  onMeta?: (conversationId: string) => void;
   onSources?: (sources: Source[]) => void;
   onToken?: (token: string) => void;
   // A "waking" status means the AI service is cold-starting; the answer will
@@ -189,12 +227,12 @@ export async function chat(
   workspaceId: string,
   question: string,
   handlers: ChatHandlers,
-  history: ChatTurn[] = [],
+  conversationId?: string,
 ): Promise<void> {
   const res = await fetch(`${API_URL}/workspaces/${workspaceId}/chat`, {
     method: "POST",
     headers: headers(token),
-    body: JSON.stringify({ question, history }),
+    body: JSON.stringify({ question, conversation_id: conversationId }),
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
@@ -215,11 +253,13 @@ export async function chat(
       if (!line.trim()) continue;
       const event = JSON.parse(line) as {
         type: string;
+        conversation_id?: string;
         sources?: Source[];
         content?: string;
         retryable?: boolean;
       };
-      if (event.type === "sources") handlers.onSources?.(event.sources ?? []);
+      if (event.type === "meta" && event.conversation_id) handlers.onMeta?.(event.conversation_id);
+      else if (event.type === "sources") handlers.onSources?.(event.sources ?? []);
       else if (event.type === "token") handlers.onToken?.(event.content ?? "");
       else if (event.type === "status") handlers.onStatus?.(event.content ?? "");
       else if (event.type === "error")
