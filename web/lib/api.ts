@@ -86,6 +86,8 @@ export type Document = {
   status: string;
   chunk_count: number;
   error?: string;
+  source_type?: string;
+  source_url?: string;
   created_at: string;
 };
 
@@ -101,6 +103,14 @@ export function createDocument(token: string, workspaceId: string, title: string
     headers: headers(token),
     body: JSON.stringify({ title, content }),
   }).then(handle<Document>);
+}
+
+export function startCrawl(token: string, workspaceId: string, url: string) {
+  return fetch(`${API_URL}/workspaces/${workspaceId}/crawls`, {
+    method: "POST",
+    headers: headers(token),
+    body: JSON.stringify({ url }),
+  }).then(handle<{ status: string; url: string }>);
 }
 
 export function reingestDocument(token: string, workspaceId: string, docId: string) {

@@ -8,6 +8,7 @@ import {
   createDocument,
   deleteDocument,
   reingestDocument,
+  startCrawl,
   wakeAI,
   ApiError,
   type Document,
@@ -52,6 +53,9 @@ export default function WorkspacePage() {
   const [reading, setReading] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [busyId, setBusyId] = useState("");
+  const [crawlURL, setCrawlURL] = useState("");
+  const [crawlMsg, setCrawlMsg] = useState("");
+  const [crawling, setCrawling] = useState(false);
 
   const load = useCallback(() => {
     const token = getToken();
@@ -86,6 +90,28 @@ export default function WorkspacePage() {
     const timer = setInterval(load, 2500);
     return () => clearInterval(timer);
   }, [hasPending, load]);
+
+  async function onCrawl() {
+    const token = getToken();
+    const url = crawlURL.trim();
+    if (!token || !url) return;
+    setError("");
+    setCrawlMsg("");
+    setCrawling(true);
+    try {
+      await startCrawl(token, workspaceId, url);
+      setCrawlMsg("Crawl queued — pages will appear below as they are fetched.");
+      setCrawlURL("");
+      // The worker picks the job up within a couple of seconds; refresh a few
+      // times so new pending documents surface (their own poll takes over).
+      window.setTimeout(load, 2500);
+      window.setTimeout(load, 6000);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "failed to queue crawl");
+    } finally {
+      setCrawling(false);
+    }
+  }
 
   async function handleFile(file: File) {
     setError("");
@@ -296,6 +322,36 @@ export default function WorkspacePage() {
           </div>
         </form>
 
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void onCrawl();
+          }}
+          className="mt-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"
+        >
+          <p className="text-sm font-semibold text-slate-800">…or crawl your docs site</p>
+          <p className="mt-0.5 text-xs text-slate-400">
+            Paste a page URL or a sitemap.xml — pages are fetched, cleaned and indexed;
+            re-crawling refreshes them.
+          </p>
+          <div className="mt-3 flex gap-2">
+            <input
+              value={crawlURL}
+              onChange={(e) => setCrawlURL(e.target.value)}
+              placeholder="https://docs.acme.com/sitemap.xml"
+              className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200"
+            />
+            <button
+              type="submit"
+              disabled={crawling || !crawlURL.trim()}
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
+            >
+              {crawling ? "Queuing…" : "Crawl"}
+            </button>
+          </div>
+          {crawlMsg && <p className="mt-2 text-xs text-emerald-600">{crawlMsg}</p>}
+        </form>
+
         {error && <p className="mt-6 rounded-lg bg-red-50 px-4 py-2 text-sm text-red-700">{error}</p>}
 
         {loading ? (
@@ -311,10 +367,20 @@ export default function WorkspacePage() {
               >
                 <div className="flex min-w-0 items-center gap-3">
                   <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-500">
-                    📄
+                    {doc.source_type === "crawl" ? "🌐" : "📄"}
                   </div>
                   <div className="min-w-0">
                     <h3 className="truncate font-semibold text-slate-900">{doc.title}</h3>
+                    {doc.source_url && (
+                      <a
+                        href={doc.source_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="block truncate text-xs text-indigo-500 hover:underline"
+                      >
+                        {doc.source_url}
+                      </a>
+                    )}
                     <p className="text-xs text-slate-400">
                       {doc.status === "ready"
                         ? `${doc.chunk_count} chunks embedded`
