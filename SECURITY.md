@@ -18,6 +18,16 @@ ragdesk is in active development; security fixes target the `main` branch.
 - **govulncheck** scans the Go service for known vulnerabilities on every CI run.
 - **CodeQL** statically analyses the Go and Python code on every push.
 
+## API key model
+
+Programmatic `/v1` keys (`rd_live_…`) are real secrets, unlike widget keys:
+only a SHA-256 hash is stored, the full secret is returned exactly once at
+creation, and listings show a display prefix. Keys carry least-privilege
+scopes (`chat`, `documents`), are limited per key (60 questions/min) on top
+of workspace quotas, track last use, and revocation (kept, auditable) cuts
+access immediately. Treat a leaked key like a password: revoke it and mint a
+new one.
+
 ## Widget trust model
 
 The embeddable widget intentionally works without user auth, so its security
