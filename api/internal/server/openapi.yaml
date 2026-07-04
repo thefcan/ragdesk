@@ -250,6 +250,83 @@ paths:
       responses:
         "204": { description: Deleted }
         "404": { $ref: "#/components/responses/Error" }
+  /workspaces/{id}/widget-keys:
+    get:
+      tags: [Widget]
+      summary: List the workspace's widget keys
+      parameters: [{ $ref: "#/components/parameters/WorkspaceId" }]
+      responses:
+        "200": { description: Widget key list }
+        "404": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [Widget]
+      summary: Mint a widget key (owner/admin)
+      description: >-
+        The key is a public identifier that ships in page source; access is
+        gated by its exact origin allowlist, per-IP and per-key rate limits
+        and the workspace's plan quota.
+      parameters: [{ $ref: "#/components/parameters/WorkspaceId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, allowed_origins]
+              properties:
+                name: { type: string }
+                allowed_origins:
+                  type: array
+                  maxItems: 10
+                  items: { type: string, example: "https://docs.acme.com" }
+      responses:
+        "201": { description: Created key (includes the rdw_ key) }
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+  /workspaces/{id}/widget-keys/{keyId}/revoke:
+    post:
+      tags: [Widget]
+      summary: Revoke a widget key (owner/admin, auditable)
+      parameters:
+        - { $ref: "#/components/parameters/WorkspaceId" }
+        - name: keyId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204": { description: Revoked }
+        "404": { $ref: "#/components/responses/Error" }
+  /public/chat:
+    post:
+      tags: [Widget]
+      summary: Visitor chat through an embedded widget (no user auth)
+      description: >-
+        Same NDJSON stream as the in-app chat (meta, sources, token, done,
+        optional status/error events). The browser Origin header must match
+        the widget key's allowlist exactly. Widget conversations are separate
+        from in-app threads; pass the conversation_id from the meta event to
+        continue one. Questions draw from the workspace's plan quota.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [widget_key, question]
+              properties:
+                widget_key: { type: string, example: "rdw_…" }
+                question: { type: string, maxLength: 4096 }
+                conversation_id: { type: string, format: uuid }
+      responses:
+        "200":
+          description: NDJSON stream
+          content:
+            application/x-ndjson:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/Error" }
+        "402": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
   /workspaces/{id}/billing:
     get:
       tags: [Billing]

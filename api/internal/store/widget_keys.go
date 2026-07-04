@@ -125,6 +125,26 @@ func (s *Store) ActiveWidgetKey(ctx context.Context, key string) (WidgetKey, err
 	return k, nil
 }
 
+// WorkspaceByID fetches a workspace without a membership check, for
+// unauthenticated paths whose access was already authorized another way (a
+// widget key naming the workspace). Callers must not expose more than they
+// need.
+func (s *Store) WorkspaceByID(ctx context.Context, workspaceID string) (Workspace, error) {
+	var w Workspace
+	err := s.pool.QueryRow(ctx,
+		`SELECT id::text, name, slug, owner_id::text, plan, subscription_status, created_at
+		 FROM workspaces WHERE id = $1`,
+		workspaceID,
+	).Scan(&w.ID, &w.Name, &w.Slug, &w.OwnerID, &w.Plan, &w.SubscriptionStatus, &w.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Workspace{}, ErrNotFound
+	}
+	if err != nil {
+		return Workspace{}, notFoundOnBadUUID(err)
+	}
+	return w, nil
+}
+
 // WidgetConversation returns a conversation only if it belongs to the
 // workspace AND was started by the widget — the public endpoint must never
 // read or extend in-app threads.

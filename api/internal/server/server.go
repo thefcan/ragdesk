@@ -70,65 +70,89 @@ func (s *Server) routes() {
 	// X-Forwarded-For / X-Real-IP headers and is spoofable (chi GHSA advisories).
 	r.Use(middleware.Recoverer)
 	r.Use(s.metrics)
-	r.Use(cors.Handler(cors.Options{
-		AllowedOrigins:   s.origins,
-		AllowedMethods:   []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodOptions},
-		AllowedHeaders:   []string{"Authorization", "Content-Type"},
-		AllowCredentials: false,
-		MaxAge:           300,
-	}))
 	r.Use(s.requestLogger)
 
-	// Everything except the streaming chat shares the general deadline. The
-	// Stripe webhook in particular must answer fast, so it stays here.
+	// App routes: CORS restricted to the web app's origins.
 	r.Group(func(r chi.Router) {
-		r.Use(middleware.Timeout(requestTimeout))
+		r.Use(cors.Handler(cors.Options{
+			AllowedOrigins:   s.origins,
+			AllowedMethods:   []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodOptions},
+			AllowedHeaders:   []string{"Authorization", "Content-Type"},
+			AllowCredentials: false,
+			MaxAge:           300,
+		}))
 
-		r.Get("/healthz", s.handleHealth)
-		r.Get("/readyz", s.handleReady)
-		r.Get("/version", s.handleVersion)
-		// Prometheus scrape target (Go runtime, process and per-route HTTP metrics).
-		r.Handle("/metrics", promhttp.Handler())
-		// Interactive API reference (Swagger UI) + the raw OpenAPI spec.
-		r.Get("/docs", s.handleDocs)
-		r.Get("/openapi.yaml", s.handleOpenAPISpec)
+		// Everything except the streaming chat shares the general deadline. The
+		// Stripe webhook in particular must answer fast, so it stays here.
+		r.Group(func(r chi.Router) {
+			r.Use(middleware.Timeout(requestTimeout))
 
-		// Stripe webhook: public (Stripe signs the payload) and verified inside.
-		r.Post("/billing/webhook", s.handleStripeWebhook)
+			r.Get("/healthz", s.handleHealth)
+			r.Get("/readyz", s.handleReady)
+			r.Get("/version", s.handleVersion)
+			// Prometheus scrape target (Go runtime, process and per-route HTTP metrics).
+			r.Handle("/metrics", promhttp.Handler())
+			// Interactive API reference (Swagger UI) + the raw OpenAPI spec.
+			r.Get("/docs", s.handleDocs)
+			r.Get("/openapi.yaml", s.handleOpenAPISpec)
 
-		r.Route("/auth", func(r chi.Router) {
-			r.Use(s.rateLimit(10, time.Minute))
-			r.Post("/register", s.handleRegister)
-			r.Post("/login", s.handleLogin)
+			// Stripe webhook: public (Stripe signs the payload) and verified inside.
+			r.Post("/billing/webhook", s.handleStripeWebhook)
+
+			r.Route("/auth", func(r chi.Router) {
+				r.Use(s.rateLimit(10, time.Minute))
+				r.Post("/register", s.handleRegister)
+				r.Post("/login", s.handleLogin)
+			})
+
+			r.Group(func(r chi.Router) {
+				r.Use(s.requireAuth)
+				r.Get("/workspaces", s.handleListWorkspaces)
+				r.Post("/workspaces", s.handleCreateWorkspace)
+				r.Get("/workspaces/{id}", s.handleGetWorkspace)
+				r.Get("/workspaces/{id}/members", s.handleListMembers)
+				r.Post("/workspaces/{id}/members", s.handleAddMember)
+				r.Get("/workspaces/{id}/documents", s.handleListDocuments)
+				r.Post("/workspaces/{id}/documents", s.handleCreateDocument)
+				r.Post("/workspaces/{id}/documents/{docId}/reingest", s.handleReingestDocument)
+				r.Delete("/workspaces/{id}/documents/{docId}", s.handleDeleteDocument)
+				r.Get("/workspaces/{id}/conversations", s.handleListConversations)
+				r.Get("/workspaces/{id}/conversations/{convId}", s.handleGetConversation)
+				r.Delete("/workspaces/{id}/conversations/{convId}", s.handleDeleteConversation)
+				r.Get("/workspaces/{id}/widget-keys", s.handleListWidgetKeys)
+				r.Post("/workspaces/{id}/widget-keys", s.handleCreateWidgetKey)
+				r.Post("/workspaces/{id}/widget-keys/{keyId}/revoke", s.handleRevokeWidgetKey)
+				r.Get("/workspaces/{id}/billing", s.handleGetBilling)
+				r.Post("/workspaces/{id}/billing/checkout", s.handleCheckout)
+				r.Post("/workspaces/{id}/billing/portal", s.handlePortal)
+				r.Post("/workspaces/{id}/billing/dev-confirm", s.handleDevConfirm)
+				r.Post("/workspaces/{id}/billing/dev-cancel", s.handleDevCancel)
+			})
 		})
 
+		// The chat stream gets its own, longer deadline (see chatTimeout).
 		r.Group(func(r chi.Router) {
+			r.Use(middleware.Timeout(chatTimeout))
 			r.Use(s.requireAuth)
-			r.Get("/workspaces", s.handleListWorkspaces)
-			r.Post("/workspaces", s.handleCreateWorkspace)
-			r.Get("/workspaces/{id}", s.handleGetWorkspace)
-			r.Get("/workspaces/{id}/members", s.handleListMembers)
-			r.Post("/workspaces/{id}/members", s.handleAddMember)
-			r.Get("/workspaces/{id}/documents", s.handleListDocuments)
-			r.Post("/workspaces/{id}/documents", s.handleCreateDocument)
-			r.Post("/workspaces/{id}/documents/{docId}/reingest", s.handleReingestDocument)
-			r.Delete("/workspaces/{id}/documents/{docId}", s.handleDeleteDocument)
-			r.Get("/workspaces/{id}/conversations", s.handleListConversations)
-			r.Get("/workspaces/{id}/conversations/{convId}", s.handleGetConversation)
-			r.Delete("/workspaces/{id}/conversations/{convId}", s.handleDeleteConversation)
-			r.Get("/workspaces/{id}/billing", s.handleGetBilling)
-			r.Post("/workspaces/{id}/billing/checkout", s.handleCheckout)
-			r.Post("/workspaces/{id}/billing/portal", s.handlePortal)
-			r.Post("/workspaces/{id}/billing/dev-confirm", s.handleDevConfirm)
-			r.Post("/workspaces/{id}/billing/dev-cancel", s.handleDevCancel)
+			r.With(s.userRateLimit(20, time.Minute)).Post("/workspaces/{id}/chat", s.handleChat)
 		})
 	})
 
-	// The chat stream gets its own, longer deadline (see chatTimeout).
+	// Public widget endpoint: embedded on customer sites, so CORS must admit
+	// any origin at the protocol level — preflights carry no body, hence no
+	// widget key to check against. The real gate is in the handler: the
+	// request's Origin must match the key's allowlist exactly, plus per-IP
+	// and per-key rate limits and the workspace's plan quota.
 	r.Group(func(r chi.Router) {
+		r.Use(cors.Handler(cors.Options{
+			AllowedOrigins:   []string{"*"},
+			AllowedMethods:   []string{http.MethodPost, http.MethodOptions},
+			AllowedHeaders:   []string{"Content-Type"},
+			AllowCredentials: false,
+			MaxAge:           300,
+		}))
 		r.Use(middleware.Timeout(chatTimeout))
-		r.Use(s.requireAuth)
-		r.With(s.userRateLimit(20, time.Minute)).Post("/workspaces/{id}/chat", s.handleChat)
+		r.With(s.rateLimit(30, time.Minute)).Post("/public/chat", s.handlePublicChat)
 	})
 }
 

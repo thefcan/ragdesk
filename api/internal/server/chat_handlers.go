@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -206,15 +207,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		history = sanitizeHistory(req.History)
 	}
 
-	// Persist the user's turn — unless it is a retry of the immediately
-	// preceding question, which would duplicate it in the transcript.
-	lastIsSame := len(history) > 0 &&
-		history[len(history)-1].Role == "user" && history[len(history)-1].Content == req.Question
-	if !lastIsSame {
-		if _, err := s.store.AppendMessage(r.Context(), conversationID, "user", req.Question, nil); err != nil {
-			s.log.Warn("persist user turn", slog.String("conversation_id", conversationID), slog.Any("err", err))
-		}
-	}
+	s.persistUserTurn(r.Context(), conversationID, req.Question, history)
 
 	// Meter the accepted message before answering. Counting here (rather than on
 	// success) makes the limit robust to clients that disconnect mid-stream.
@@ -222,21 +215,36 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("increment chat usage", slog.String("workspace_id", workspaceID), slog.Any("err", err))
 	}
 
+	s.streamAnswer(w, r, workspaceID, conversationID, req.Question, history)
+}
+
+// persistUserTurn records the user's message — unless it is a retry of the
+// immediately preceding question, which would duplicate it in the transcript.
+func (s *Server) persistUserTurn(ctx context.Context, conversationID, question string, history []ai.ChatTurn) {
+	if n := len(history); n > 0 && history[n-1].Role == "user" && history[n-1].Content == question {
+		return
+	}
+	if _, err := s.store.AppendMessage(ctx, conversationID, "user", question, nil); err != nil {
+		s.log.Warn("persist user turn", slog.String("conversation_id", conversationID), slog.Any("err", err))
+	}
+}
+
+// streamAnswer announces the thread in a meta event (unknown event types are
+// ignored by older clients), streams the AI's answer through, and persists
+// the assistant's turn only when an answer actually arrived — a failed turn
+// stays out of the transcript so a retry reads naturally. Shared by the
+// in-app and public widget chat paths.
+func (s *Server) streamAnswer(w http.ResponseWriter, r *http.Request, workspaceID, conversationID, question string, history []ai.ChatTurn) {
 	w.Header().Set("Content-Type", "application/x-ndjson")
-	// Tell the client which thread it is in before any tokens flow (new
-	// threads are created server-side); unknown event types are ignored by
-	// older clients.
 	meta, _ := json.Marshal(map[string]string{"type": "meta", "conversation_id": conversationID})
 	_, _ = w.Write(append(meta, '\n'))
 
 	cw := &captureStream{ResponseWriter: w}
-	streamErr := s.ai.Chat(r.Context(), workspaceID, req.Question, history, cw)
+	streamErr := s.ai.Chat(r.Context(), workspaceID, question, history, cw)
 	if streamErr != nil {
 		s.log.Error("chat stream", slog.String("workspace_id", workspaceID), slog.Any("err", streamErr))
 	}
 
-	// Persist the assistant's turn only when an answer actually streamed; a
-	// failed turn stays out of the transcript so a retry reads naturally.
 	if content, sources := parseCapturedAnswer(cw.buf.Bytes()); streamErr == nil && strings.TrimSpace(content) != "" {
 		if _, err := s.store.AppendMessage(r.Context(), conversationID, "assistant", content, sources); err != nil {
 			s.log.Warn("persist assistant turn", slog.String("conversation_id", conversationID), slog.Any("err", err))

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net"
@@ -9,23 +10,28 @@ import (
 	"time"
 )
 
-// rateLimitBy returns middleware allowing up to `limit` requests per key within
-// `window`, backed by Redis (INCR + EXPIRE). It fails open if Redis is
+// allowRate reports whether another request under `key` fits within limit per
+// window, backed by Redis (INCR + EXPIRE). It fails open if Redis is
 // unavailable so a cache outage degrades to no limiting rather than an outage.
+func (s *Server) allowRate(ctx context.Context, key string, limit int, window time.Duration) bool {
+	count, err := s.rdb.Incr(ctx, key).Result()
+	if err != nil {
+		s.log.Warn("rate limit unavailable", slog.Any("err", err))
+		return true
+	}
+	if count == 1 {
+		s.rdb.Expire(ctx, key, window)
+	}
+	return count <= int64(limit)
+}
+
+// rateLimitBy returns middleware allowing up to `limit` requests per key
+// within `window` (see allowRate for the backing mechanics).
 func (s *Server) rateLimitBy(limit int, window time.Duration, keyFn func(*http.Request) string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			key := fmt.Sprintf("rl:%s:%s", r.URL.Path, keyFn(r))
-			count, err := s.rdb.Incr(r.Context(), key).Result()
-			if err != nil {
-				s.log.Warn("rate limit unavailable", slog.Any("err", err))
-				next.ServeHTTP(w, r)
-				return
-			}
-			if count == 1 {
-				s.rdb.Expire(r.Context(), key, window)
-			}
-			if count > int64(limit) {
+			if !s.allowRate(r.Context(), key, limit, window) {
 				w.Header().Set("Retry-After", strconv.Itoa(int(window.Seconds())))
 				writeError(w, http.StatusTooManyRequests, "too many requests, please slow down")
 				return

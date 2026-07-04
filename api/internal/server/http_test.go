@@ -673,6 +673,177 @@ func TestConversationTenantIsolationHTTP(t *testing.T) {
 	}
 }
 
+// publicChat posts to the widget endpoint with the given Origin header.
+func publicChat(t *testing.T, h http.Handler, origin, payload string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/public/chat", strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+// TestWidgetPublicChatFlow covers the embed path end to end: mint a key,
+// chat from an allowed origin without any auth, resume the same widget
+// conversation, and see the thread land in the owner's conversation list.
+func TestWidgetPublicChatFlow(t *testing.T) {
+	turns := make(chan int, 2)
+	aiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			History []struct{ Role, Content string } `json:"history"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		turns <- len(body.History)
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = io.WriteString(w, `{"type":"sources","sources":[]}`+"\n")
+		_, _ = io.WriteString(w, `{"type":"token","content":"Widget answer."}`+"\n")
+		_, _ = io.WriteString(w, `{"type":"done"}`+"\n")
+	}))
+	defer aiSrv.Close()
+
+	h := newTestServer(t, aiSrv.URL)
+	_, body := doJSON(t, h, http.MethodPost, "/auth/register", "", map[string]any{
+		"email": "alice@example.com", "password": "supersecret",
+	})
+	token, _ := body["token"].(string)
+	wsID, _ := body["workspace"].(map[string]any)["id"].(string)
+
+	code, keyBody := doJSON(t, h, http.MethodPost, "/workspaces/"+wsID+"/widget-keys", token,
+		map[string]any{"name": "Docs", "allowed_origins": []string{"https://Docs.Acme.com/"}})
+	if code != http.StatusCreated {
+		t.Fatalf("create key status = %d, body %v", code, keyBody)
+	}
+	widgetKey, _ := keyBody["key"].(string)
+	origins, _ := keyBody["allowed_origins"].([]any)
+	if len(origins) != 1 || origins[0] != "https://docs.acme.com" {
+		t.Fatalf("origins = %v, want normalized https://docs.acme.com", origins)
+	}
+
+	// Visitor asks from the allowed origin — no Authorization header at all.
+	rec := publicChat(t, h, "https://docs.acme.com",
+		`{"widget_key":"`+widgetKey+`","question":"How do I install?"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("public chat status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	convID := metaConversationID(t, rec.Body.String())
+	if !strings.Contains(rec.Body.String(), "Widget answer.") {
+		t.Fatalf("stream missing the answer: %s", rec.Body.String())
+	}
+	if n := <-turns; n != 0 {
+		t.Fatalf("first widget question sent %d history turns, want 0", n)
+	}
+
+	// Follow-up resumes the widget thread with server-side history.
+	rec = publicChat(t, h, "https://docs.acme.com",
+		`{"widget_key":"`+widgetKey+`","question":"And after that?","conversation_id":"`+convID+`"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("widget follow-up status = %d", rec.Code)
+	}
+	if n := <-turns; n != 2 {
+		t.Fatalf("widget follow-up sent %d history turns, want 2", n)
+	}
+
+	// The owner sees the widget thread, tagged with its source.
+	code, out := doJSON(t, h, http.MethodGet, "/workspaces/"+wsID+"/conversations", token, nil)
+	if code != http.StatusOK {
+		t.Fatalf("list status = %d", code)
+	}
+	convs, _ := out["conversations"].([]any)
+	if len(convs) != 1 {
+		t.Fatalf("owner sees %d conversations, want 1", len(convs))
+	}
+	if src := convs[0].(map[string]any)["source"]; src != "widget" {
+		t.Fatalf("conversation source = %v, want widget", src)
+	}
+}
+
+// TestWidgetPublicChatGates locks down the public endpoint: origin allowlist,
+// unknown/revoked keys, in-app thread isolation and the plan quota.
+func TestWidgetPublicChatGates(t *testing.T) {
+	aiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = io.WriteString(w, `{"type":"token","content":"ok"}`+"\n")
+		_, _ = io.WriteString(w, `{"type":"done"}`+"\n")
+	}))
+	defer aiSrv.Close()
+
+	h, pool := newTestServerAndPool(t, aiSrv.URL)
+	_, body := doJSON(t, h, http.MethodPost, "/auth/register", "", map[string]any{
+		"email": "alice@example.com", "password": "supersecret",
+	})
+	token, _ := body["token"].(string)
+	wsID, _ := body["workspace"].(map[string]any)["id"].(string)
+
+	_, keyBody := doJSON(t, h, http.MethodPost, "/workspaces/"+wsID+"/widget-keys", token,
+		map[string]any{"name": "Docs", "allowed_origins": []string{"https://docs.acme.com"}})
+	widgetKey, _ := keyBody["key"].(string)
+	keyID, _ := keyBody["id"].(string)
+
+	ask := `{"widget_key":"` + widgetKey + `","question":"hi"}`
+
+	if rec := publicChat(t, h, "", ask); rec.Code != http.StatusForbidden {
+		t.Fatalf("missing origin status = %d, want 403", rec.Code)
+	}
+	if rec := publicChat(t, h, "https://evil.example.com", ask); rec.Code != http.StatusForbidden {
+		t.Fatalf("wrong origin status = %d, want 403", rec.Code)
+	}
+	if rec := publicChat(t, h, "https://docs.acme.com", `{"widget_key":"rdw_nope","question":"hi"}`); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unknown key status = %d, want 401", rec.Code)
+	}
+
+	// An in-app conversation id must never resolve on the public path.
+	req := httptest.NewRequest(http.MethodPost, "/workspaces/"+wsID+"/chat", strings.NewReader(`{"question":"private"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	appConv := metaConversationID(t, rec.Body.String())
+	if rec := publicChat(t, h, "https://docs.acme.com",
+		`{"widget_key":"`+widgetKey+`","question":"peek","conversation_id":"`+appConv+`"}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("in-app thread via widget status = %d, want 404", rec.Code)
+	}
+
+	// Quota: seed the workspace to its monthly cap and expect 402.
+	if _, err := pool.Exec(context.Background(),
+		`INSERT INTO usage_counters (workspace_id, period, metric, count) VALUES ($1, $2, 'chat_messages', 1000000)
+		 ON CONFLICT (workspace_id, period, metric) DO UPDATE SET count = EXCLUDED.count`,
+		wsID, time.Now().UTC().Format("2006-01")); err != nil {
+		t.Fatalf("seed usage: %v", err)
+	}
+	if rec := publicChat(t, h, "https://docs.acme.com", ask); rec.Code != http.StatusPaymentRequired {
+		t.Fatalf("over-quota status = %d, want 402", rec.Code)
+	}
+	if _, err := pool.Exec(context.Background(), `DELETE FROM usage_counters WHERE workspace_id = $1`, wsID); err != nil {
+		t.Fatalf("reset usage: %v", err)
+	}
+
+	// Revoked keys stop working immediately.
+	if code, _ := doJSON(t, h, http.MethodPost, "/workspaces/"+wsID+"/widget-keys/"+keyID+"/revoke", token, nil); code != http.StatusNoContent {
+		t.Fatalf("revoke status = %d, want 204", code)
+	}
+	if rec := publicChat(t, h, "https://docs.acme.com", ask); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked key status = %d, want 401", rec.Code)
+	}
+
+	// Management requires owner/admin: a fresh outsider cannot mint keys here.
+	_, body = doJSON(t, h, http.MethodPost, "/auth/register", "", map[string]any{
+		"email": "mallory@example.com", "password": "supersecret",
+	})
+	malloryToken, _ := body["token"].(string)
+	if code, _ := doJSON(t, h, http.MethodPost, "/workspaces/"+wsID+"/widget-keys", malloryToken,
+		map[string]any{"name": "x", "allowed_origins": []string{"https://a.example"}}); code != http.StatusNotFound {
+		t.Fatalf("outsider create key status = %d, want 404", code)
+	}
+	// Bad origins are rejected up front.
+	if code, _ := doJSON(t, h, http.MethodPost, "/workspaces/"+wsID+"/widget-keys", token,
+		map[string]any{"name": "x", "allowed_origins": []string{"ftp://files.acme.com"}}); code != http.StatusBadRequest {
+		t.Fatalf("ftp origin status = %d, want 400", code)
+	}
+}
+
 func TestChatQuestionSizeLimit(t *testing.T) {
 	h := newTestServer(t, "http://unused")
 	_, body := doJSON(t, h, http.MethodPost, "/auth/register", "", map[string]any{
