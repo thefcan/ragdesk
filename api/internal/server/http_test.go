@@ -296,6 +296,11 @@ func TestChatStreamIsNotBuffered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read first line: %v", err)
 	}
+	if strings.Contains(first, `"meta"`) { // conversation id announcement precedes tokens
+		if first, err = rd.ReadString('\n'); err != nil {
+			t.Fatalf("read token line: %v", err)
+		}
+	}
 	firstAt := time.Now()
 	if !strings.Contains(first, `"early"`) {
 		t.Fatalf("first line = %q, want the early token", first)
@@ -435,6 +440,236 @@ func TestChatWakesSleepingAIAndMetersOnce(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("chat_messages usage = %d, want exactly 1", count)
+	}
+}
+
+// metaConversationID extracts the conversation id from the stream's meta event.
+func metaConversationID(t *testing.T, stream string) string {
+	t.Helper()
+	for _, line := range strings.Split(stream, "\n") {
+		var ev struct {
+			Type           string `json:"type"`
+			ConversationID string `json:"conversation_id"`
+		}
+		if json.Unmarshal([]byte(line), &ev) == nil && ev.Type == "meta" {
+			return ev.ConversationID
+		}
+	}
+	t.Fatalf("stream has no meta event: %s", stream)
+	return ""
+}
+
+// TestChatCreatesAndResumesConversation covers the server-side history flow:
+// the first message opens a thread (meta event), turns are persisted, and a
+// follow-up with conversation_id gets its context from the transcript.
+func TestChatCreatesAndResumesConversation(t *testing.T) {
+	turns := make(chan int, 2)
+	aiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			History []struct{ Role, Content string } `json:"history"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		turns <- len(body.History)
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = io.WriteString(w, `{"type":"sources","sources":[{"document_id":"d","title":"Doc","snippet":"x"}]}`+"\n")
+		_, _ = io.WriteString(w, `{"type":"token","content":"Answer."}`+"\n")
+		_, _ = io.WriteString(w, `{"type":"done"}`+"\n")
+	}))
+	defer aiSrv.Close()
+
+	h := newTestServer(t, aiSrv.URL)
+	_, body := doJSON(t, h, http.MethodPost, "/auth/register", "", map[string]any{
+		"email": "alice@example.com", "password": "supersecret",
+	})
+	token, _ := body["token"].(string)
+	ws, _ := body["workspace"].(map[string]any)
+	wsID, _ := ws["id"].(string)
+
+	send := func(payload string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/workspaces/"+wsID+"/chat", strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// First message: no conversation_id -> a thread is opened server-side.
+	rec := send(`{"question":"What is the refund window?"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first chat status = %d", rec.Code)
+	}
+	convID := metaConversationID(t, rec.Body.String())
+	if convID == "" {
+		t.Fatal("meta event carried no conversation id")
+	}
+	if n := <-turns; n != 0 {
+		t.Fatalf("first message sent %d history turns, want 0", n)
+	}
+
+	// Follow-up in the same thread: history is rebuilt from the transcript.
+	rec = send(`{"question":"And for annual plans?","conversation_id":"` + convID + `"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("follow-up status = %d", rec.Code)
+	}
+	if got := metaConversationID(t, rec.Body.String()); got != convID {
+		t.Fatalf("follow-up meta conversation = %s, want %s", got, convID)
+	}
+	if n := <-turns; n != 2 {
+		t.Fatalf("follow-up sent %d history turns, want 2 (user+assistant)", n)
+	}
+
+	// The transcript now holds all four turns, with citations on answers.
+	code, out := doJSON(t, h, http.MethodGet, "/workspaces/"+wsID+"/conversations/"+convID, token, nil)
+	if code != http.StatusOK {
+		t.Fatalf("get conversation status = %d", code)
+	}
+	msgs, _ := out["messages"].([]any)
+	if len(msgs) != 4 {
+		t.Fatalf("transcript has %d messages, want 4", len(msgs))
+	}
+	last, _ := msgs[3].(map[string]any)
+	if last["role"] != "assistant" || last["sources"] == nil {
+		t.Fatalf("last turn = %v, want an assistant turn with sources", last)
+	}
+
+	// And the thread shows up in the listing with a derived title.
+	code, out = doJSON(t, h, http.MethodGet, "/workspaces/"+wsID+"/conversations", token, nil)
+	if code != http.StatusOK {
+		t.Fatalf("list status = %d", code)
+	}
+	convs, _ := out["conversations"].([]any)
+	if len(convs) != 1 {
+		t.Fatalf("listed %d conversations, want 1", len(convs))
+	}
+	first, _ := convs[0].(map[string]any)
+	if first["title"] != "What is the refund window?" {
+		t.Fatalf("title = %v, want the opening question", first["title"])
+	}
+}
+
+// TestChatFailedAnswerIsNotPersisted keeps failed turns out of the transcript
+// and dedups the user turn when the same question is retried.
+func TestChatFailedAnswerIsNotPersisted(t *testing.T) {
+	var calls atomic.Int32
+	aiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusInternalServerError) // permanent -> no wake/retry
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = io.WriteString(w, `{"type":"sources","sources":[]}`+"\n")
+		_, _ = io.WriteString(w, `{"type":"token","content":"Recovered."}`+"\n")
+		_, _ = io.WriteString(w, `{"type":"done"}`+"\n")
+	}))
+	defer aiSrv.Close()
+
+	h := newTestServer(t, aiSrv.URL)
+	_, body := doJSON(t, h, http.MethodPost, "/auth/register", "", map[string]any{
+		"email": "alice@example.com", "password": "supersecret",
+	})
+	token, _ := body["token"].(string)
+	ws, _ := body["workspace"].(map[string]any)
+	wsID, _ := ws["id"].(string)
+
+	send := func(payload string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/workspaces/"+wsID+"/chat", strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Failing first attempt: user turn persisted, assistant turn NOT.
+	rec := send(`{"question":"Will this fail?"}`)
+	convID := metaConversationID(t, rec.Body.String())
+	if !strings.Contains(rec.Body.String(), `"type":"error"`) {
+		t.Fatalf("expected an error event, got %s", rec.Body.String())
+	}
+	code, out := doJSON(t, h, http.MethodGet, "/workspaces/"+wsID+"/conversations/"+convID, token, nil)
+	if code != http.StatusOK {
+		t.Fatalf("get conversation status = %d", code)
+	}
+	msgs, _ := out["messages"].([]any)
+	if len(msgs) != 1 {
+		t.Fatalf("after failure transcript has %d messages, want 1 (just the user turn)", len(msgs))
+	}
+
+	// Retry of the same question: user turn must not duplicate.
+	rec = send(`{"question":"Will this fail?","conversation_id":"` + convID + `"}`)
+	if strings.Contains(rec.Body.String(), `"type":"error"`) {
+		t.Fatalf("retry should have succeeded, got %s", rec.Body.String())
+	}
+	_, out = doJSON(t, h, http.MethodGet, "/workspaces/"+wsID+"/conversations/"+convID, token, nil)
+	msgs, _ = out["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("after retry transcript has %d messages, want 2 (deduped user + assistant)", len(msgs))
+	}
+}
+
+// TestConversationTenantIsolationHTTP keeps one tenant's threads invisible to another.
+func TestConversationTenantIsolationHTTP(t *testing.T) {
+	aiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = io.WriteString(w, `{"type":"token","content":"ok"}`+"\n")
+		_, _ = io.WriteString(w, `{"type":"done"}`+"\n")
+	}))
+	defer aiSrv.Close()
+
+	h := newTestServer(t, aiSrv.URL)
+	_, body := doJSON(t, h, http.MethodPost, "/auth/register", "", map[string]any{
+		"email": "alice@example.com", "password": "supersecret",
+	})
+	aliceToken, _ := body["token"].(string)
+	ws, _ := body["workspace"].(map[string]any)
+	aliceWS, _ := ws["id"].(string)
+
+	req := httptest.NewRequest(http.MethodPost, "/workspaces/"+aliceWS+"/chat", strings.NewReader(`{"question":"secret"}`))
+	req.Header.Set("Authorization", "Bearer "+aliceToken)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	convID := metaConversationID(t, rec.Body.String())
+
+	_, body = doJSON(t, h, http.MethodPost, "/auth/register", "", map[string]any{
+		"email": "mallory@example.com", "password": "supersecret",
+	})
+	malloryToken, _ := body["token"].(string)
+	malloryWS, _ := body["workspace"].(map[string]any)["id"].(string)
+
+	// Mallory cannot see or delete Alice's thread — via Alice's workspace id
+	// (not a member) or her own (wrong workspace).
+	for _, path := range []string{
+		"/workspaces/" + aliceWS + "/conversations",
+		"/workspaces/" + aliceWS + "/conversations/" + convID,
+		"/workspaces/" + malloryWS + "/conversations/" + convID,
+	} {
+		if code, _ := doJSON(t, h, http.MethodGet, path, malloryToken, nil); code != http.StatusNotFound {
+			t.Fatalf("GET %s as mallory = %d, want 404", path, code)
+		}
+	}
+	if code, _ := doJSON(t, h, http.MethodDelete, "/workspaces/"+malloryWS+"/conversations/"+convID, malloryToken, nil); code != http.StatusNotFound {
+		t.Fatalf("foreign delete = %d, want 404", code)
+	}
+	// Chatting into someone else's conversation id is a 404 too.
+	req = httptest.NewRequest(http.MethodPost, "/workspaces/"+malloryWS+"/chat",
+		strings.NewReader(`{"question":"peek","conversation_id":"`+convID+`"}`))
+	req.Header.Set("Authorization", "Bearer "+malloryToken)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("chat into foreign conversation = %d, want 404", rec.Code)
+	}
+
+	// The owner can delete their thread.
+	if code, _ := doJSON(t, h, http.MethodDelete, "/workspaces/"+aliceWS+"/conversations/"+convID, aliceToken, nil); code != http.StatusNoContent {
+		t.Fatalf("owner delete = %d, want 204", code)
 	}
 }
 

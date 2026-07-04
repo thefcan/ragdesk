@@ -167,13 +167,17 @@ paths:
       tags: [Chat]
       summary: Ask a question — streaming RAG answer with citations
       description: >-
-        Streams newline-delimited JSON. The first line is a `sources` event;
-        each following `token` event carries a `content` fragment that
+        Streams newline-delimited JSON. The first line is a `meta` event
+        carrying the `conversation_id` (a new conversation is created
+        server-side when none is supplied); then a `sources` event; each
+        following `token` event carries a `content` fragment that
         concatenates into the answer, ending with a `done` event. While a
         slept AI service is being woken (free-tier cold start) a `status`
-        event with `content: "waking"` may arrive first. On failure the
-        stream ends with an `error` event whose optional `retryable: true`
-        invites the client to resend the question.
+        event with `content: "waking"` may arrive. On failure the stream
+        ends with an `error` event whose optional `retryable: true` invites
+        the client to resend the question. Turns are persisted server-side;
+        follow-up context is rebuilt from the conversation, so clients no
+        longer need to replay history.
       parameters: [{ $ref: "#/components/parameters/WorkspaceId" }]
       requestBody:
         required: true
@@ -184,11 +188,18 @@ paths:
               required: [question]
               properties:
                 question: { type: string, maxLength: 4096 }
+                conversation_id:
+                  type: string
+                  description: >-
+                    Resume this conversation (history is loaded server-side).
+                    Omit to start a new one; its id arrives in the stream's
+                    `meta` event.
                 history:
                   type: array
                   description: >-
-                    Prior conversation turns for follow-up context. Only the
-                    most recent turns are used; older turns are dropped.
+                    Deprecated — ignored when conversation_id is set. Prior
+                    turns replayed by legacy clients; only the most recent
+                    turns are used.
                   items:
                     type: object
                     required: [role, content]
@@ -206,6 +217,39 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApiError" }
+  /workspaces/{id}/conversations:
+    get:
+      tags: [Chat]
+      summary: List conversations, most recent activity first
+      parameters: [{ $ref: "#/components/parameters/WorkspaceId" }]
+      responses:
+        "200": { description: Conversation list }
+        "404": { $ref: "#/components/responses/Error" }
+  /workspaces/{id}/conversations/{convId}:
+    get:
+      tags: [Chat]
+      summary: Fetch a conversation with its full transcript
+      parameters:
+        - { $ref: "#/components/parameters/WorkspaceId" }
+        - name: convId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200": { description: Conversation with its messages }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Chat]
+      summary: Delete a conversation and its messages
+      parameters:
+        - { $ref: "#/components/parameters/WorkspaceId" }
+        - name: convId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204": { description: Deleted }
+        "404": { $ref: "#/components/responses/Error" }
   /workspaces/{id}/billing:
     get:
       tags: [Billing]
