@@ -28,6 +28,17 @@ of workspace quotas, track last use, and revocation (kept, auditable) cuts
 access immediately. Treat a leaked key like a password: revoke it and mint a
 new one.
 
+## Crawler safety
+
+The docs crawler only ever fetches what a workspace member explicitly asked
+for, and is hardened against SSRF: http/https only; private, loopback,
+link-local (incl. cloud metadata) and multicast destinations are refused at
+dial time — after DNS resolution, on every redirect hop — so a hostname
+pointing at an internal address is caught regardless of spelling; response
+bodies, timeouts, redirect counts and sitemap fan-out (25 pages) are all
+bounded. Crawled pages count against the workspace's document cap; the
+crawler assumes you own the docs you crawl (it does not evaluate robots.txt).
+
 ## Widget trust model
 
 The embeddable widget intentionally works without user auth, so its security
