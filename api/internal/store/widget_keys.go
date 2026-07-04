@@ -149,33 +149,10 @@ func (s *Store) WorkspaceByID(ctx context.Context, workspaceID string) (Workspac
 // workspace AND was started by the widget — the public endpoint must never
 // read or extend in-app threads.
 func (s *Store) WidgetConversation(ctx context.Context, workspaceID, conversationID string) (Conversation, error) {
-	var c Conversation
-	err := s.pool.QueryRow(ctx,
-		`SELECT id::text, workspace_id::text, title, source, created_at, updated_at
-		 FROM conversations
-		 WHERE id = $1 AND workspace_id = $2 AND source = 'widget'`,
-		conversationID, workspaceID,
-	).Scan(&c.ID, &c.WorkspaceID, &c.Title, &c.Source, &c.CreatedAt, &c.UpdatedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Conversation{}, ErrNotFound
-	}
-	if err != nil {
-		return Conversation{}, notFoundOnBadUUID(err)
-	}
-	return c, nil
+	return s.ConversationFrom(ctx, workspaceID, conversationID, "widget")
 }
 
 // CreateWidgetConversation starts a widget-sourced thread (no user attached).
 func (s *Store) CreateWidgetConversation(ctx context.Context, workspaceID, title string) (Conversation, error) {
-	var c Conversation
-	err := s.pool.QueryRow(ctx,
-		`INSERT INTO conversations (workspace_id, title, source)
-		 VALUES ($1, $2, 'widget')
-		 RETURNING id::text, workspace_id::text, title, source, created_at, updated_at`,
-		workspaceID, title,
-	).Scan(&c.ID, &c.WorkspaceID, &c.Title, &c.Source, &c.CreatedAt, &c.UpdatedAt)
-	if err != nil {
-		return Conversation{}, notFoundOnBadUUID(err)
-	}
-	return c, nil
+	return s.CreateConversationFrom(ctx, workspaceID, title, "widget")
 }

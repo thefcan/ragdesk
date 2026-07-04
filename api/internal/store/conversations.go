@@ -135,6 +135,42 @@ func (s *Store) ConversationMessages(ctx context.Context, userID, workspaceID, c
 	return out, rows.Err()
 }
 
+// ConversationFrom returns a conversation only if it belongs to the workspace
+// AND was started from the given source — channel endpoints (widget, api)
+// must never read or extend threads from another channel.
+func (s *Store) ConversationFrom(ctx context.Context, workspaceID, conversationID, source string) (Conversation, error) {
+	var c Conversation
+	err := s.pool.QueryRow(ctx,
+		`SELECT id::text, workspace_id::text, title, source, created_at, updated_at
+		 FROM conversations
+		 WHERE id = $1 AND workspace_id = $2 AND source = $3`,
+		conversationID, workspaceID, source,
+	).Scan(&c.ID, &c.WorkspaceID, &c.Title, &c.Source, &c.CreatedAt, &c.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Conversation{}, ErrNotFound
+	}
+	if err != nil {
+		return Conversation{}, notFoundOnBadUUID(err)
+	}
+	return c, nil
+}
+
+// CreateConversationFrom starts a thread attributed to a non-user channel
+// (widget, api); workspace authorization happened upstream (key checks).
+func (s *Store) CreateConversationFrom(ctx context.Context, workspaceID, title, source string) (Conversation, error) {
+	var c Conversation
+	err := s.pool.QueryRow(ctx,
+		`INSERT INTO conversations (workspace_id, title, source)
+		 VALUES ($1, $2, $3)
+		 RETURNING id::text, workspace_id::text, title, source, created_at, updated_at`,
+		workspaceID, title, source,
+	).Scan(&c.ID, &c.WorkspaceID, &c.Title, &c.Source, &c.CreatedAt, &c.UpdatedAt)
+	if err != nil {
+		return Conversation{}, notFoundOnBadUUID(err)
+	}
+	return c, nil
+}
+
 // AppendMessage adds a turn and bumps the conversation's activity time.
 // Visibility must have been checked by the caller; this runs in one
 // transaction so a thread can never gain a message without a bumped
