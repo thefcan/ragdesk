@@ -17,3 +17,28 @@ ragdesk is in active development; security fixes target the `main` branch.
 - **Dependabot** keeps Go, Python, Docker and GitHub Actions dependencies patched.
 - **govulncheck** scans the Go service for known vulnerabilities on every CI run.
 - **CodeQL** statically analyses the Go and Python code on every push.
+
+## Widget trust model
+
+The embeddable widget intentionally works without user auth, so its security
+model is worth spelling out:
+
+- **The widget key is public.** It ships in customer page source (`rdw_…`) and
+  only names a workspace — possession grants nothing by itself.
+- **The gates are server-side:** the browser `Origin` header must match the
+  key's allowlist exactly (scheme + host + port, normalized); requests pass a
+  per-IP limit and a per-key budget (60 questions/min) backed by Redis; every
+  question draws down the workspace's monthly plan quota (402 when exhausted);
+  revoking a key (kept, auditable) cuts access immediately.
+- **Thread isolation:** widget conversations are stored with
+  `source = 'widget'` and the public endpoint can neither read nor extend
+  in-app threads; a widget key never exposes documents, members or billing.
+- **XSS containment:** `widget.js` renders exclusively via `textContent`
+  inside a closed shadow root — model output can never inject markup or
+  styles into the host page.
+- **Known limits (accepted):** a non-browser client can forge the `Origin`
+  header, which is why rate limits and the plan quota — not the origin check —
+  bound abuse; visitor questions are visible to the workspace's members in
+  the conversation list (surface this in your own privacy notice); and, as
+  with any LLM product, retrieved documents plus visitor questions form the
+  prompt, so treat model output as untrusted content — the UI already does.

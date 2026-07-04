@@ -51,6 +51,23 @@ web app — all on Render's free tier.
 > Render's free Postgres is time-limited and free services sleep when idle —
 > fine for a demo. For always-on, bump the relevant plans.
 
+## Embedding the widget
+
+Workspace → **Embed widget** mints a key with an origin allowlist and shows a
+copy-paste snippet:
+
+```html
+<script src="https://ragdesk-web.onrender.com/widget.js" async
+        data-key="rdw_…"
+        data-api="https://ragdesk-api.onrender.com"
+        data-ai="https://ragdesk-ai.onrender.com"></script>
+```
+
+`data-ai` is optional but recommended on free-tier deploys: the widget pings
+the AI service from the visitor's browser when the panel opens, which is the
+only kind of request that wakes a slept instance (see below). The trust model
+is documented in [SECURITY.md](../SECURITY.md#widget-trust-model).
+
 ## Cold starts
 
 Free services spin down after ~15 minutes idle, and — verified live — Render
