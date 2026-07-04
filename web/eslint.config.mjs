@@ -12,6 +12,9 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Static assets served verbatim; widget.js is deliberately plain vanilla
+    // JS so it can run unbundled on any customer page.
+    "public/**",
   ]),
 ]);
 

@@ -210,6 +210,42 @@ export function deleteConversation(token: string, workspaceId: string, conversat
   }).then(handle<Record<string, never>>);
 }
 
+export type WidgetKey = {
+  id: string;
+  workspace_id: string;
+  key: string;
+  name: string;
+  allowed_origins: string[];
+  created_at: string;
+  revoked_at?: string | null;
+};
+
+export function listWidgetKeys(token: string, workspaceId: string) {
+  return fetch(`${API_URL}/workspaces/${workspaceId}/widget-keys`, {
+    headers: headers(token),
+  }).then(handle<{ widget_keys: WidgetKey[] }>);
+}
+
+export function createWidgetKey(
+  token: string,
+  workspaceId: string,
+  name: string,
+  allowedOrigins: string[],
+) {
+  return fetch(`${API_URL}/workspaces/${workspaceId}/widget-keys`, {
+    method: "POST",
+    headers: headers(token),
+    body: JSON.stringify({ name, allowed_origins: allowedOrigins }),
+  }).then(handle<WidgetKey>);
+}
+
+export function revokeWidgetKey(token: string, workspaceId: string, keyId: string) {
+  return fetch(`${API_URL}/workspaces/${workspaceId}/widget-keys/${keyId}/revoke`, {
+    method: "POST",
+    headers: headers(token),
+  }).then(handle<Record<string, never>>);
+}
+
 type ChatHandlers = {
   // Which conversation this exchange belongs to (a new one is created
   // server-side when the request carries no conversation_id).

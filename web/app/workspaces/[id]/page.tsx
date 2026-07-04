@@ -198,6 +198,12 @@ export default function WorkspacePage() {
           <h1 className="text-2xl font-bold text-slate-900">Documents</h1>
           <div className="flex items-center gap-2">
             <Link
+              href={`/workspaces/${workspaceId}/widget`}
+              className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-100"
+            >
+              🔌 Embed widget
+            </Link>
+            <Link
               href={`/workspaces/${workspaceId}/billing`}
               className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-100"
             >
