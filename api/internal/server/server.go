@@ -122,6 +122,9 @@ func (s *Server) routes() {
 				r.Get("/workspaces/{id}/widget-keys", s.handleListWidgetKeys)
 				r.Post("/workspaces/{id}/widget-keys", s.handleCreateWidgetKey)
 				r.Post("/workspaces/{id}/widget-keys/{keyId}/revoke", s.handleRevokeWidgetKey)
+				r.Get("/workspaces/{id}/api-keys", s.handleListAPIKeys)
+				r.Post("/workspaces/{id}/api-keys", s.handleCreateAPIKey)
+				r.Post("/workspaces/{id}/api-keys/{keyId}/revoke", s.handleRevokeAPIKey)
 				r.Get("/workspaces/{id}/billing", s.handleGetBilling)
 				r.Post("/workspaces/{id}/billing/checkout", s.handleCheckout)
 				r.Post("/workspaces/{id}/billing/portal", s.handlePortal)
@@ -153,6 +156,22 @@ func (s *Server) routes() {
 		}))
 		r.Use(middleware.Timeout(chatTimeout))
 		r.With(s.rateLimit(30, time.Minute)).Post("/public/chat", s.handlePublicChat)
+	})
+
+	// Programmatic v1 API: server-to-server, authenticated by hashed API keys
+	// with per-endpoint scopes (no CORS — not a browser surface).
+	r.Group(func(r chi.Router) {
+		r.Use(middleware.Timeout(chatTimeout))
+		r.Use(s.requireAPIKey("chat"))
+		r.With(s.rateLimitBy(apiKeyRateLimit, apiKeyRateWindow, func(r *http.Request) string {
+			return apiKeyFrom(r.Context()).ID
+		})).Post("/v1/chat", s.handleV1Chat)
+	})
+	r.Group(func(r chi.Router) {
+		r.Use(middleware.Timeout(requestTimeout))
+		r.Use(s.requireAPIKey("documents"))
+		r.Post("/v1/documents", s.handleV1CreateDocument)
+		r.Get("/v1/documents", s.handleV1ListDocuments)
 	})
 }
 

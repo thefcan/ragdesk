@@ -844,6 +844,166 @@ func TestWidgetPublicChatGates(t *testing.T) {
 	}
 }
 
+// v1Request hits the programmatic API with an rd_live_ secret.
+func v1Request(t *testing.T, h http.Handler, method, path, secret, payload string) *httptest.ResponseRecorder {
+	t.Helper()
+	var body io.Reader
+	if payload != "" {
+		body = strings.NewReader(payload)
+	}
+	req := httptest.NewRequest(method, path, body)
+	req.Header.Set("Content-Type", "application/json")
+	if secret != "" {
+		req.Header.Set("Authorization", "Bearer "+secret)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+// TestV1APIKeyFlow exercises the programmatic surface end to end: mint a key
+// (secret shown once), push a document, chat with follow-up context, and see
+// the api-sourced thread in the owner's list.
+func TestV1APIKeyFlow(t *testing.T) {
+	turns := make(chan int, 2)
+	aiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			History []struct{ Role, Content string } `json:"history"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		turns <- len(body.History)
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = io.WriteString(w, `{"type":"sources","sources":[]}`+"\n")
+		_, _ = io.WriteString(w, `{"type":"token","content":"API answer."}`+"\n")
+		_, _ = io.WriteString(w, `{"type":"done"}`+"\n")
+	}))
+	defer aiSrv.Close()
+
+	h := newTestServer(t, aiSrv.URL)
+	_, body := doJSON(t, h, http.MethodPost, "/auth/register", "", map[string]any{
+		"email": "alice@example.com", "password": "supersecret",
+	})
+	token, _ := body["token"].(string)
+	wsID, _ := body["workspace"].(map[string]any)["id"].(string)
+
+	code, keyBody := doJSON(t, h, http.MethodPost, "/workspaces/"+wsID+"/api-keys", token,
+		map[string]any{"name": "CI", "scopes": []string{"chat", "documents"}})
+	if code != http.StatusCreated {
+		t.Fatalf("create key status = %d, body %v", code, keyBody)
+	}
+	secret, _ := keyBody["key"].(string)
+	if !strings.HasPrefix(secret, "rd_live_") {
+		t.Fatalf("secret = %q", secret)
+	}
+	// Listings never reveal the secret again.
+	_, listBody := doJSON(t, h, http.MethodGet, "/workspaces/"+wsID+"/api-keys", token, nil)
+	items, _ := listBody["api_keys"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("api_keys = %v", listBody)
+	}
+	if k, _ := items[0].(map[string]any); k["key"] != nil && k["key"] != "" {
+		t.Fatalf("listing leaked the secret: %v", k["key"])
+	}
+
+	// Push a document programmatically (a docs pipeline would do this in CI).
+	rec := v1Request(t, h, http.MethodPost, "/v1/documents", secret,
+		`{"title":"Guide","content":"install with npm"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("v1 create document status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	rec = v1Request(t, h, http.MethodGet, "/v1/documents", secret, "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"Guide"`) {
+		t.Fatalf("v1 list status = %d, body %s", rec.Code, rec.Body.String())
+	}
+
+	// Chat + follow-up with server-side history under source=api.
+	rec = v1Request(t, h, http.MethodPost, "/v1/chat", secret, `{"question":"How to install?"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("v1 chat status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	convID := metaConversationID(t, rec.Body.String())
+	if n := <-turns; n != 0 {
+		t.Fatalf("first api question sent %d history turns, want 0", n)
+	}
+	rec = v1Request(t, h, http.MethodPost, "/v1/chat", secret,
+		`{"question":"And then?","conversation_id":"`+convID+`"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("v1 follow-up status = %d", rec.Code)
+	}
+	if n := <-turns; n != 2 {
+		t.Fatalf("api follow-up sent %d history turns, want 2", n)
+	}
+
+	code, out := doJSON(t, h, http.MethodGet, "/workspaces/"+wsID+"/conversations", token, nil)
+	if code != http.StatusOK {
+		t.Fatalf("owner list status = %d", code)
+	}
+	convs, _ := out["conversations"].([]any)
+	if len(convs) != 1 || convs[0].(map[string]any)["source"] != "api" {
+		t.Fatalf("owner conversations = %v, want one api-sourced thread", convs)
+	}
+}
+
+// TestV1AuthScopesAndIsolation locks the programmatic surface down.
+func TestV1AuthScopesAndIsolation(t *testing.T) {
+	aiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = io.WriteString(w, `{"type":"token","content":"ok"}`+"\n")
+		_, _ = io.WriteString(w, `{"type":"done"}`+"\n")
+	}))
+	defer aiSrv.Close()
+
+	h := newTestServer(t, aiSrv.URL)
+	_, body := doJSON(t, h, http.MethodPost, "/auth/register", "", map[string]any{
+		"email": "alice@example.com", "password": "supersecret",
+	})
+	token, _ := body["token"].(string)
+	wsID, _ := body["workspace"].(map[string]any)["id"].(string)
+
+	// No key / a JWT is not an API key.
+	if rec := v1Request(t, h, http.MethodPost, "/v1/chat", "", `{"question":"x"}`); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("no key status = %d, want 401", rec.Code)
+	}
+	if rec := v1Request(t, h, http.MethodPost, "/v1/chat", token, `{"question":"x"}`); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("jwt-as-key status = %d, want 401", rec.Code)
+	}
+
+	// Scope enforcement: a chat-only key cannot touch documents.
+	_, keyBody := doJSON(t, h, http.MethodPost, "/workspaces/"+wsID+"/api-keys", token,
+		map[string]any{"name": "chat only", "scopes": []string{"chat"}})
+	chatOnly, _ := keyBody["key"].(string)
+	keyID, _ := keyBody["id"].(string)
+	if rec := v1Request(t, h, http.MethodPost, "/v1/documents", chatOnly, `{"title":"t","content":"c"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("chat-only on documents status = %d, want 403", rec.Code)
+	}
+
+	// Channel isolation: an in-app thread never resolves for the api channel.
+	req := httptest.NewRequest(http.MethodPost, "/workspaces/"+wsID+"/chat", strings.NewReader(`{"question":"private"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	appConv := metaConversationID(t, rec.Body.String())
+	if rec := v1Request(t, h, http.MethodPost, "/v1/chat", chatOnly,
+		`{"question":"peek","conversation_id":"`+appConv+`"}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("app thread via v1 status = %d, want 404", rec.Code)
+	}
+
+	// Unknown scopes are rejected at mint time.
+	if code, _ := doJSON(t, h, http.MethodPost, "/workspaces/"+wsID+"/api-keys", token,
+		map[string]any{"name": "bad", "scopes": []string{"admin"}}); code != http.StatusBadRequest {
+		t.Fatalf("bad scope status = %d, want 400", code)
+	}
+
+	// Revocation cuts programmatic access immediately.
+	if code, _ := doJSON(t, h, http.MethodPost, "/workspaces/"+wsID+"/api-keys/"+keyID+"/revoke", token, nil); code != http.StatusNoContent {
+		t.Fatalf("revoke status = %d, want 204", code)
+	}
+	if rec := v1Request(t, h, http.MethodPost, "/v1/chat", chatOnly, `{"question":"x"}`); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked key status = %d, want 401", rec.Code)
+	}
+}
+
 func TestChatQuestionSizeLimit(t *testing.T) {
 	h := newTestServer(t, "http://unused")
 	_, body := doJSON(t, h, http.MethodPost, "/auth/register", "", map[string]any{

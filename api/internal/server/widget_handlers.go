@@ -12,7 +12,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/thefcan/ragdesk/api/internal/ai"
 	"github.com/thefcan/ragdesk/api/internal/billing"
 	"github.com/thefcan/ragdesk/api/internal/store"
 )
@@ -213,33 +212,15 @@ func (s *Server) handlePublicChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Resolve the widget-sourced thread (never an in-app one).
-	var history []ai.ChatTurn
-	conversationID := strings.TrimSpace(req.ConversationID)
-	if conversationID != "" {
-		if _, err := s.store.WidgetConversation(r.Context(), key.WorkspaceID, conversationID); err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				writeError(w, http.StatusNotFound, "conversation not found")
-				return
-			}
-			s.serverError(w, err)
+	// Resolve the widget-sourced thread (never an in-app or api one).
+	conversationID, history, err := s.resolveChannelThread(r.Context(), key.WorkspaceID, req.ConversationID, req.Question, "widget")
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "conversation not found")
 			return
 		}
-		turns, err := s.store.RecentTurns(r.Context(), conversationID, maxHistoryTurns)
-		if err != nil {
-			s.log.Warn("load widget history", slog.String("conversation_id", conversationID), slog.Any("err", err))
-		}
-		for _, t := range turns {
-			history = append(history, ai.ChatTurn{Role: t.Role, Content: t.Content})
-		}
-		history = sanitizeHistory(history)
-	} else {
-		conv, err := s.store.CreateWidgetConversation(r.Context(), key.WorkspaceID, conversationTitle(req.Question))
-		if err != nil {
-			s.serverError(w, err)
-			return
-		}
-		conversationID = conv.ID
+		s.serverError(w, err)
+		return
 	}
 
 	s.persistUserTurn(r.Context(), conversationID, req.Question, history)

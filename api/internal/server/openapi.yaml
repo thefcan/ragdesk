@@ -327,6 +327,107 @@ paths:
         "402": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "429": { $ref: "#/components/responses/Error" }
+  /workspaces/{id}/api-keys:
+    get:
+      tags: [API keys]
+      summary: List the workspace's API keys (prefixes only, never secrets)
+      parameters: [{ $ref: "#/components/parameters/WorkspaceId" }]
+      responses:
+        "200": { description: API key list }
+        "404": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [API keys]
+      summary: Mint an API key (owner/admin) — the secret is returned once
+      parameters: [{ $ref: "#/components/parameters/WorkspaceId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                scopes:
+                  type: array
+                  items: { type: string, enum: [chat, documents] }
+                  description: Defaults to both scopes when omitted.
+      responses:
+        "201": { description: Created key; `key` holds the rd_live_ secret, shown only here }
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+  /workspaces/{id}/api-keys/{keyId}/revoke:
+    post:
+      tags: [API keys]
+      summary: Revoke an API key (owner/admin, auditable)
+      parameters:
+        - { $ref: "#/components/parameters/WorkspaceId" }
+        - name: keyId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204": { description: Revoked }
+        "404": { $ref: "#/components/responses/Error" }
+  /v1/chat:
+    post:
+      tags: [Programmatic v1]
+      summary: Ask a question with an API key (scope `chat`)
+      description: >-
+        `Authorization: Bearer rd_live_…`. Same NDJSON stream as the in-app
+        chat. Conversations live under the `api` channel — separate from
+        in-app and widget threads; pass the `conversation_id` from the meta
+        event to continue one. Questions draw from the workspace plan quota;
+        each key is limited to 60 questions/minute.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [question]
+              properties:
+                question: { type: string, maxLength: 4096 }
+                conversation_id: { type: string, format: uuid }
+      responses:
+        "200":
+          description: NDJSON stream
+          content:
+            application/x-ndjson:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/Error" }
+        "402": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+  /v1/documents:
+    get:
+      tags: [Programmatic v1]
+      summary: List documents with an API key (scope `documents`)
+      responses:
+        "200": { description: Document list }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [Programmatic v1]
+      summary: Upload a document with an API key (scope `documents`)
+      description: >-
+        Push content from a docs pipeline (e.g. CI). The document is chunked,
+        embedded and indexed asynchronously, exactly like an in-app upload.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title, content]
+              properties:
+                title: { type: string }
+                content: { type: string, description: "Plain text, max 1 MiB" }
+      responses:
+        "201": { description: Pending document }
+        "401": { $ref: "#/components/responses/Error" }
+        "402": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
   /workspaces/{id}/billing:
     get:
       tags: [Billing]
