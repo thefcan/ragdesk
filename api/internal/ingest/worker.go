@@ -1,38 +1,44 @@
-// Package ingest provides the document-ingestion queue and worker. Uploads are
-// enqueued in Redis and processed asynchronously: load text -> AI chunk+embed
-// -> update document status.
+// Package ingest provides the asynchronous job queue and worker. Work
+// (document ingestion, crawls) is enqueued in Postgres and processed with
+// FOR UPDATE SKIP LOCKED: claim deletes the row, and recovery re-enqueues
+// from domain state, so a crash between claim and completion loses nothing.
 package ingest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"time"
-
-	"github.com/redis/go-redis/v9"
 
 	"github.com/thefcan/ragdesk/api/internal/ai"
 	"github.com/thefcan/ragdesk/api/internal/store"
 )
 
-const queueKey = "ragdesk:ingest"
+// Job kinds understood by the worker.
+const (
+	KindIngest = "ingest"
+)
 
-// Queue enqueues documents for ingestion.
-type Queue struct {
-	rdb *redis.Client
+type ingestPayload struct {
+	DocumentID string `json:"document_id"`
 }
 
-// NewQueue returns a Queue backed by Redis.
-func NewQueue(rdb *redis.Client) *Queue { return &Queue{rdb: rdb} }
+// Queue enqueues asynchronous work.
+type Queue struct {
+	store *store.Store
+}
+
+// NewQueue returns a Queue backed by the Postgres jobs table.
+func NewQueue(st *store.Store) *Queue { return &Queue{store: st} }
 
 // Enqueue schedules a document for ingestion.
 func (q *Queue) Enqueue(ctx context.Context, documentID string) error {
-	return q.rdb.LPush(ctx, queueKey, documentID).Err()
+	return q.store.EnqueueJob(ctx, KindIngest, ingestPayload{DocumentID: documentID}, 0)
 }
 
-// Worker consumes the ingestion queue.
+// Worker consumes the job queue.
 type Worker struct {
-	rdb   *redis.Client
 	queue *Queue
 	store *store.Store
 	ai    *ai.Client
@@ -43,48 +49,73 @@ type Worker struct {
 	// wake-and-retry). Retrying blocks the single worker, so the schedule is
 	// short and bounded. Overridable in tests.
 	RetryDelays []time.Duration
+	// PollInterval is how long the worker sleeps when the queue is empty.
+	PollInterval time.Duration
 }
 
 // NewWorker builds a Worker.
-func NewWorker(rdb *redis.Client, st *store.Store, aiClient *ai.Client, log *slog.Logger) *Worker {
+func NewWorker(st *store.Store, aiClient *ai.Client, log *slog.Logger) *Worker {
 	return &Worker{
-		rdb:         rdb,
-		queue:       NewQueue(rdb),
-		store:       st,
-		ai:          aiClient,
-		log:         log,
-		RetryDelays: []time.Duration{30 * time.Second, time.Minute},
+		queue:        NewQueue(st),
+		store:        st,
+		ai:           aiClient,
+		log:          log,
+		RetryDelays:  []time.Duration{30 * time.Second, time.Minute},
+		PollInterval: 2 * time.Second,
 	}
 }
 
-// Run recovers any pending work, then consumes the queue until ctx is cancelled.
+// Run recovers any pending work, then polls the queue until ctx is cancelled.
 func (w *Worker) Run(ctx context.Context) {
-	w.log.Info("ingest worker started")
+	w.log.Info("job worker started")
 	w.Recover(ctx)
 	for {
 		if ctx.Err() != nil {
-			w.log.Info("ingest worker stopped")
+			w.log.Info("job worker stopped")
 			return
 		}
-		res, err := w.rdb.BRPop(ctx, 5*time.Second, queueKey).Result()
+		job, err := w.store.ClaimJob(ctx)
 		if err != nil {
-			if errors.Is(err, redis.Nil) {
-				continue // idle timeout
-			}
 			if ctx.Err() != nil {
-				w.log.Info("ingest worker stopped")
+				w.log.Info("job worker stopped")
 				return
 			}
-			w.log.Warn("ingest dequeue", slog.Any("err", err))
-			time.Sleep(time.Second)
+			w.log.Warn("claim job", slog.Any("err", err))
+			w.sleep(ctx, time.Second)
 			continue
 		}
-		w.Process(ctx, res[1])
+		if job == nil {
+			w.sleep(ctx, w.PollInterval)
+			continue
+		}
+		w.Dispatch(ctx, *job)
 	}
 }
 
-// Recover re-enqueues documents left pending (e.g. by a crash). Ingestion is
-// idempotent, so re-processing an in-flight document is harmless.
+func (w *Worker) sleep(ctx context.Context, d time.Duration) {
+	select {
+	case <-time.After(d):
+	case <-ctx.Done():
+	}
+}
+
+// Dispatch routes one claimed job to its handler.
+func (w *Worker) Dispatch(ctx context.Context, job store.Job) {
+	switch job.Kind {
+	case KindIngest:
+		var p ingestPayload
+		if err := json.Unmarshal(job.Payload, &p); err != nil {
+			w.log.Error("ingest payload", slog.Any("err", err))
+			return
+		}
+		w.Process(ctx, p.DocumentID)
+	default:
+		w.log.Warn("unknown job kind", slog.String("kind", job.Kind))
+	}
+}
+
+// Recover re-enqueues documents left pending (e.g. by a crash mid-job).
+// Ingestion is idempotent, so re-processing an in-flight document is harmless.
 func (w *Worker) Recover(ctx context.Context) {
 	ids, err := w.store.PendingDocumentIDs(ctx)
 	if err != nil {

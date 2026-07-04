@@ -12,9 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/redis/go-redis/v9"
 
 	"github.com/thefcan/ragdesk/api/internal/ai"
 	"github.com/thefcan/ragdesk/api/internal/ingest"
@@ -22,8 +20,8 @@ import (
 )
 
 // newDocFixture prepares a clean store holding one pending document and
-// returns the store, the owning user id and the document.
-func newDocFixture(t *testing.T) (*store.Store, string, store.Document) {
+// returns the store, its pool, the owning user id and the document.
+func newDocFixture(t *testing.T) (*store.Store, *pgxpool.Pool, string, store.Document) {
 	t.Helper()
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
@@ -40,7 +38,7 @@ func newDocFixture(t *testing.T) (*store.Store, string, store.Document) {
 		t.Fatalf("migrate: %v", err)
 	}
 	if _, err := pool.Exec(context.Background(),
-		`TRUNCATE users, workspaces, workspace_members, documents, chunks RESTART IDENTITY CASCADE`); err != nil {
+		`TRUNCATE users, workspaces, workspace_members, documents, chunks, jobs RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 
@@ -57,7 +55,7 @@ func newDocFixture(t *testing.T) (*store.Store, string, store.Document) {
 	if err != nil {
 		t.Fatalf("document: %v", err)
 	}
-	return st, u.ID, doc
+	return st, pool, u.ID, doc
 }
 
 // documentAfter fetches the document's current row.
@@ -74,38 +72,7 @@ func documentAfter(t *testing.T, st *store.Store, userID string, doc store.Docum
 }
 
 func TestWorkerProcess(t *testing.T) {
-	dsn := os.Getenv("DATABASE_URL")
-	if dsn == "" {
-		t.Skip("DATABASE_URL not set; skipping integration test")
-	}
-	pool, err := pgxpool.New(context.Background(), dsn)
-	if err != nil {
-		t.Fatalf("pool: %v", err)
-	}
-	t.Cleanup(pool.Close)
-
-	st := store.New(pool)
-	if err := st.Migrate(context.Background()); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	if _, err := pool.Exec(context.Background(),
-		`TRUNCATE users, workspaces, workspace_members, documents, chunks RESTART IDENTITY CASCADE`); err != nil {
-		t.Fatalf("truncate: %v", err)
-	}
-
-	ctx := context.Background()
-	u, err := st.CreateUser(ctx, "alice@example.com", "h")
-	if err != nil {
-		t.Fatalf("user: %v", err)
-	}
-	ws, err := st.CreateWorkspace(ctx, u.ID, "WS", "ws")
-	if err != nil {
-		t.Fatalf("workspace: %v", err)
-	}
-	doc, err := st.CreateDocument(ctx, u.ID, ws.ID, "Doc", "some text to ingest", -1)
-	if err != nil {
-		t.Fatalf("document: %v", err)
-	}
+	st, _, userID, doc := newDocFixture(t)
 
 	// Fake AI service returns a fixed chunk count.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -114,72 +81,76 @@ func TestWorkerProcess(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	worker := ingest.NewWorker(nil, st, ai.NewClient(srv.URL, ""), slog.New(slog.NewTextHandler(io.Discard, nil)))
-	worker.Process(ctx, doc.ID)
+	worker := ingest.NewWorker(st, ai.NewClient(srv.URL, ""), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	worker.Process(context.Background(), doc.ID)
 
-	docs, err := st.ListDocuments(ctx, u.ID, ws.ID)
-	if err != nil {
-		t.Fatalf("list: %v", err)
+	got := documentAfter(t, st, userID, doc)
+	if got.Status != "ready" || got.ChunkCount != 3 {
+		t.Fatalf("after process: %+v, want ready/3", got)
 	}
-	if len(docs) != 1 || docs[0].Status != "ready" || docs[0].ChunkCount != 3 {
-		t.Fatalf("after process: %+v, want ready/3", docs)
+}
+
+// TestQueueRoundTripThroughDispatch drives the Postgres-backed queue end to
+// end: enqueue, claim (which deletes the row), dispatch, document ready.
+func TestQueueRoundTripThroughDispatch(t *testing.T) {
+	st, pool, userID, doc := newDocFixture(t)
+	ctx := context.Background()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"chunk_count": 2}`))
+	}))
+	defer srv.Close()
+
+	if err := ingest.NewQueue(st).Enqueue(ctx, doc.ID); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	job, err := st.ClaimJob(ctx)
+	if err != nil || job == nil {
+		t.Fatalf("claim = %+v, %v", job, err)
+	}
+	if job.Kind != ingest.KindIngest || !strings.Contains(string(job.Payload), doc.ID) {
+		t.Fatalf("job = %+v", job)
+	}
+	// Claiming removed the row; nothing else is due.
+	if second, _ := st.ClaimJob(ctx); second != nil {
+		t.Fatalf("second claim = %+v, want nil", second)
+	}
+
+	worker := ingest.NewWorker(st, ai.NewClient(srv.URL, ""), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	worker.Dispatch(ctx, *job)
+
+	got := documentAfter(t, st, userID, doc)
+	if got.Status != "ready" || got.ChunkCount != 2 {
+		t.Fatalf("after dispatch: %+v, want ready/2", got)
+	}
+
+	var left int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM jobs`).Scan(&left); err != nil {
+		t.Fatalf("count jobs: %v", err)
+	}
+	if left != 0 {
+		t.Fatalf("jobs left = %d, want 0", left)
 	}
 }
 
 func TestWorkerRecoverRequeuesPending(t *testing.T) {
-	dsn := os.Getenv("DATABASE_URL")
-	if dsn == "" {
-		t.Skip("DATABASE_URL not set; skipping integration test")
-	}
-	pool, err := pgxpool.New(context.Background(), dsn)
-	if err != nil {
-		t.Fatalf("pool: %v", err)
-	}
-	t.Cleanup(pool.Close)
-
-	st := store.New(pool)
-	if err := st.Migrate(context.Background()); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	if _, err := pool.Exec(context.Background(),
-		`TRUNCATE users, workspaces, workspace_members, documents, chunks RESTART IDENTITY CASCADE`); err != nil {
-		t.Fatalf("truncate: %v", err)
-	}
-
+	st, pool, _, doc := newDocFixture(t) // stays pending
 	ctx := context.Background()
-	u, err := st.CreateUser(ctx, "alice@example.com", "h")
-	if err != nil {
-		t.Fatalf("user: %v", err)
-	}
-	ws, err := st.CreateWorkspace(ctx, u.ID, "WS", "ws")
-	if err != nil {
-		t.Fatalf("workspace: %v", err)
-	}
-	doc, err := st.CreateDocument(ctx, u.ID, ws.ID, "Doc", "text", -1) // stays pending
-	if err != nil {
-		t.Fatalf("document: %v", err)
-	}
 
-	mr, err := miniredis.Run()
-	if err != nil {
-		t.Fatalf("miniredis: %v", err)
-	}
-	t.Cleanup(mr.Close)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-
-	worker := ingest.NewWorker(rdb, st, ai.NewClient("http://unused", ""), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	worker := ingest.NewWorker(st, ai.NewClient("http://unused", ""), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	worker.Recover(ctx)
 
-	queued, err := rdb.LRange(ctx, "ragdesk:ingest", 0, -1).Result()
-	if err != nil {
-		t.Fatalf("lrange: %v", err)
+	var kind, payload string
+	if err := pool.QueryRow(ctx, `SELECT kind, payload::text FROM jobs`).Scan(&kind, &payload); err != nil {
+		t.Fatalf("job row: %v", err)
 	}
-	if len(queued) != 1 || queued[0] != doc.ID {
-		t.Fatalf("queue = %v, want [%s]", queued, doc.ID)
+	if kind != ingest.KindIngest || !strings.Contains(payload, doc.ID) {
+		t.Fatalf("recovered job = %s %s, want ingest for %s", kind, payload, doc.ID)
 	}
 }
 
-// slepyAI mimics a Render free-tier AI service: /ingest answers with the given
+// sleepyAI mimics a Render free-tier AI service: /ingest answers with the given
 // statuses in order (0 = success), /healthz always succeeds.
 type sleepyAI struct {
 	ingestStatus []int
@@ -212,14 +183,14 @@ func newFastClient(url string) *ai.Client {
 }
 
 func TestWorkerRetriesTransientIngestFailure(t *testing.T) {
-	st, userID, doc := newDocFixture(t)
+	st, _, userID, doc := newDocFixture(t)
 	// The client's own three attempts all hit 502 (-> ErrUnavailable), then
 	// the worker's second attempt succeeds on the fourth POST overall.
 	mock := &sleepyAI{ingestStatus: []int{502, 502, 502}}
 	srv := mock.server()
 	defer srv.Close()
 
-	worker := ingest.NewWorker(nil, st, newFastClient(srv.URL), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	worker := ingest.NewWorker(st, newFastClient(srv.URL), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	worker.RetryDelays = []time.Duration{0}
 	worker.Process(context.Background(), doc.ID)
 
@@ -236,12 +207,12 @@ func TestWorkerRetriesTransientIngestFailure(t *testing.T) {
 }
 
 func TestWorkerMarksFailedAfterRetriesExhausted(t *testing.T) {
-	st, userID, doc := newDocFixture(t)
+	st, _, userID, doc := newDocFixture(t)
 	mock := &sleepyAI{ingestStatus: []int{502, 502, 502, 502, 502, 502}}
 	srv := mock.server()
 	defer srv.Close()
 
-	worker := ingest.NewWorker(nil, st, newFastClient(srv.URL), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	worker := ingest.NewWorker(st, newFastClient(srv.URL), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	worker.RetryDelays = []time.Duration{0}
 	worker.Process(context.Background(), doc.ID)
 
@@ -258,12 +229,12 @@ func TestWorkerMarksFailedAfterRetriesExhausted(t *testing.T) {
 }
 
 func TestWorkerMarksFailedImmediatelyOnPermanentError(t *testing.T) {
-	st, userID, doc := newDocFixture(t)
+	st, _, userID, doc := newDocFixture(t)
 	mock := &sleepyAI{ingestStatus: []int{http.StatusInternalServerError}}
 	srv := mock.server()
 	defer srv.Close()
 
-	worker := ingest.NewWorker(nil, st, newFastClient(srv.URL), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	worker := ingest.NewWorker(st, newFastClient(srv.URL), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	worker.RetryDelays = []time.Duration{0}
 	worker.Process(context.Background(), doc.ID)
 

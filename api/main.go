@@ -106,7 +106,7 @@ func main() {
 
 	// Async ingestion worker.
 	aiClient := ai.NewClient(cfg.AIServiceURL, cfg.AIInternalToken)
-	worker := ingest.NewWorker(rdb, st, aiClient, log)
+	worker := ingest.NewWorker(st, aiClient, log)
 	workerCtx, stopWorker := context.WithCancel(context.Background())
 	go worker.Run(workerCtx)
 

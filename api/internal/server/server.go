@@ -41,7 +41,7 @@ func New(st *store.Store, rdb *redis.Client, iss *auth.Issuer, aiClient *ai.Clie
 		rdb:        rdb,
 		issuer:     iss,
 		ai:         aiClient,
-		queue:      ingest.NewQueue(rdb),
+		queue:      ingest.NewQueue(st),
 		billing:    billingProvider,
 		origins:    corsOrigins,
 		webBaseURL: webBaseURL,
