@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/thefcan/ragdesk/api/internal/ai"
+	"github.com/thefcan/ragdesk/api/internal/crawl"
 	"github.com/thefcan/ragdesk/api/internal/store"
 )
 
@@ -44,6 +45,10 @@ type Worker struct {
 	ai    *ai.Client
 	log   *slog.Logger
 
+	// Fetcher downloads pages for crawl jobs; tests swap in one that may
+	// reach localhost.
+	Fetcher *crawl.Fetcher
+
 	// RetryDelays are the waits between ingestion attempts while the AI
 	// service is unavailable (each attempt already includes the client's own
 	// wake-and-retry). Retrying blocks the single worker, so the schedule is
@@ -60,6 +65,7 @@ func NewWorker(st *store.Store, aiClient *ai.Client, log *slog.Logger) *Worker {
 		store:        st,
 		ai:           aiClient,
 		log:          log,
+		Fetcher:      crawl.NewFetcher(),
 		RetryDelays:  []time.Duration{30 * time.Second, time.Minute},
 		PollInterval: 2 * time.Second,
 	}
@@ -109,6 +115,8 @@ func (w *Worker) Dispatch(ctx context.Context, job store.Job) {
 			return
 		}
 		w.Process(ctx, p.DocumentID)
+	case KindCrawl:
+		w.processCrawl(ctx, job)
 	default:
 		w.log.Warn("unknown job kind", slog.String("kind", job.Kind))
 	}

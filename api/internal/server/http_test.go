@@ -49,7 +49,7 @@ func newTestServerAndPool(t *testing.T, aiURL string) (http.Handler, *pgxpool.Po
 		t.Fatalf("migrate: %v", err)
 	}
 	if _, err := pool.Exec(context.Background(),
-		`TRUNCATE users, workspaces, workspace_members, documents, chunks, usage_counters, processed_webhook_events RESTART IDENTITY CASCADE`); err != nil {
+		`TRUNCATE users, workspaces, workspace_members, documents, chunks, usage_counters, processed_webhook_events, jobs RESTART IDENTITY CASCADE`); err != nil {
 		t.Fatalf("truncate: %v", err)
 	}
 
@@ -1001,6 +1001,42 @@ func TestV1AuthScopesAndIsolation(t *testing.T) {
 	}
 	if rec := v1Request(t, h, http.MethodPost, "/v1/chat", chatOnly, `{"question":"x"}`); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("revoked key status = %d, want 401", rec.Code)
+	}
+}
+
+// TestStartCrawlEndpoint queues crawl jobs and rejects unsafe URLs up front.
+func TestStartCrawlEndpoint(t *testing.T) {
+	h, pool := newTestServerAndPool(t, "http://unused")
+	_, body := doJSON(t, h, http.MethodPost, "/auth/register", "", map[string]any{
+		"email": "alice@example.com", "password": "supersecret",
+	})
+	token, _ := body["token"].(string)
+	wsID, _ := body["workspace"].(map[string]any)["id"].(string)
+
+	code, out := doJSON(t, h, http.MethodPost, "/workspaces/"+wsID+"/crawls", token,
+		map[string]any{"url": "https://docs.acme.com/sitemap.xml"})
+	if code != http.StatusAccepted {
+		t.Fatalf("crawl status = %d, body %v", code, out)
+	}
+	var kind, payload string
+	if err := pool.QueryRow(context.Background(), `SELECT kind, payload::text FROM jobs WHERE kind = 'crawl'`).Scan(&kind, &payload); err != nil {
+		t.Fatalf("job row: %v", err)
+	}
+	if kind != "crawl" || !strings.Contains(payload, "docs.acme.com") {
+		t.Fatalf("job = %s %s", kind, payload)
+	}
+
+	// SSRF and scheme guards reject before anything is queued.
+	for _, bad := range []string{"http://127.0.0.1/admin", "http://169.254.169.254/", "ftp://x", "nope"} {
+		if code, _ := doJSON(t, h, http.MethodPost, "/workspaces/"+wsID+"/crawls", token,
+			map[string]any{"url": bad}); code != http.StatusBadRequest {
+			t.Fatalf("crawl %q status = %d, want 400", bad, code)
+		}
+	}
+	// Foreign workspaces stay invisible.
+	if code, _ := doJSON(t, h, http.MethodPost, "/workspaces/00000000-0000-0000-0000-000000000000/crawls", token,
+		map[string]any{"url": "https://docs.acme.com"}); code != http.StatusNotFound {
+		t.Fatalf("foreign crawl status = %d, want 404", code)
 	}
 }
 

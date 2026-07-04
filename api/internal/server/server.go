@@ -115,6 +115,7 @@ func (s *Server) routes() {
 				r.Get("/workspaces/{id}/documents", s.handleListDocuments)
 				r.Post("/workspaces/{id}/documents", s.handleCreateDocument)
 				r.Post("/workspaces/{id}/documents/{docId}/reingest", s.handleReingestDocument)
+				r.Post("/workspaces/{id}/crawls", s.handleStartCrawl)
 				r.Delete("/workspaces/{id}/documents/{docId}", s.handleDeleteDocument)
 				r.Get("/workspaces/{id}/conversations", s.handleListConversations)
 				r.Get("/workspaces/{id}/conversations/{convId}", s.handleGetConversation)

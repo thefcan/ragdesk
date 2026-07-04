@@ -154,9 +154,9 @@ func (s *Store) CreateDocumentInWorkspace(ctx context.Context, workspaceID, titl
 		`INSERT INTO documents (workspace_id, title, source_text)
 		 SELECT $1, $2, $3
 		 WHERE $4 < 0 OR (SELECT count(*) FROM documents WHERE workspace_id = $1) < $4
-		 RETURNING id::text, workspace_id::text, title, status, chunk_count, COALESCE(error, ''), created_at`,
+		 RETURNING id::text, workspace_id::text, title, status, chunk_count, COALESCE(error, ''), source_type, COALESCE(source_url, ''), created_at`,
 		workspaceID, title, sourceText, maxDocuments,
-	).Scan(&d.ID, &d.WorkspaceID, &d.Title, &d.Status, &d.ChunkCount, &d.Error, &d.CreatedAt)
+	).Scan(&d.ID, &d.WorkspaceID, &d.Title, &d.Status, &d.ChunkCount, &d.Error, &d.SourceType, &d.SourceURL, &d.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Document{}, ErrLimitReached
 	}
@@ -169,7 +169,7 @@ func (s *Store) CreateDocumentInWorkspace(ctx context.Context, workspaceID, titl
 // ListDocumentsInWorkspace lists documents for workspace-level callers.
 func (s *Store) ListDocumentsInWorkspace(ctx context.Context, workspaceID string) ([]Document, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT id::text, workspace_id::text, title, status, chunk_count, COALESCE(error, ''), created_at
+		`SELECT id::text, workspace_id::text, title, status, chunk_count, COALESCE(error, ''), source_type, COALESCE(source_url, ''), created_at
 		 FROM documents WHERE workspace_id = $1 ORDER BY created_at DESC`,
 		workspaceID,
 	)
@@ -180,7 +180,7 @@ func (s *Store) ListDocumentsInWorkspace(ctx context.Context, workspaceID string
 	out := []Document{}
 	for rows.Next() {
 		var d Document
-		if err := rows.Scan(&d.ID, &d.WorkspaceID, &d.Title, &d.Status, &d.ChunkCount, &d.Error, &d.CreatedAt); err != nil {
+		if err := rows.Scan(&d.ID, &d.WorkspaceID, &d.Title, &d.Status, &d.ChunkCount, &d.Error, &d.SourceType, &d.SourceURL, &d.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, d)

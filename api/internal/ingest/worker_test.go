@@ -150,6 +150,101 @@ func TestWorkerRecoverRequeuesPending(t *testing.T) {
 	}
 }
 
+// TestCrawlSitemapFansOutAndIngestsPages drives a full crawl: the sitemap job
+// fans out into page jobs, pages are extracted and stored as documents, their
+// ingest jobs run, and a re-crawl refreshes instead of duplicating.
+func TestCrawlSitemapFansOutAndIngestsPages(t *testing.T) {
+	st, pool, userID, seedDoc := newDocFixture(t)
+	ctx := context.Background()
+
+	// The fixture's pending upload would interfere with counting; finish it.
+	if err := st.MarkDocumentReady(ctx, seedDoc.ID, 1); err != nil {
+		t.Fatalf("seed ready: %v", err)
+	}
+
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sitemap.xml":
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<?xml version="1.0"?><urlset><url><loc>`+
+				"http://"+r.Host+`/a</loc></url><url><loc>http://`+r.Host+`/b</loc></url></urlset>`)
+		case "/a":
+			_, _ = io.WriteString(w, `<html><head><title>Page A</title></head><body><p>Alpha content here.</p></body></html>`)
+		case "/b":
+			_, _ = io.WriteString(w, `<html><head><title>Page B</title></head><body><p>Beta content here.</p></body></html>`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer site.Close()
+
+	aiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"chunk_count":1}`)
+	}))
+	defer aiSrv.Close()
+
+	worker := ingest.NewWorker(st, ai.NewClient(aiSrv.URL, ""), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	worker.Fetcher.AllowPrivate = true // the fake site lives on localhost
+
+	if err := ingest.NewQueue(st).EnqueueCrawl(ctx, seedDoc.WorkspaceID, site.URL+"/sitemap.xml", false); err != nil {
+		t.Fatalf("enqueue crawl: %v", err)
+	}
+	// Drain the queue: sitemap -> 2 page crawls -> 2 ingests.
+	for i := 0; i < 20; i++ {
+		job, err := st.ClaimJob(ctx)
+		if err != nil {
+			t.Fatalf("claim: %v", err)
+		}
+		if job == nil {
+			break
+		}
+		worker.Dispatch(ctx, *job)
+	}
+
+	docs, err := st.ListDocuments(ctx, userID, seedDoc.WorkspaceID)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(docs) != 3 { // seed upload + two crawled pages
+		t.Fatalf("documents = %d, want 3: %+v", len(docs), docs)
+	}
+	crawled := map[string]store.Document{}
+	for _, d := range docs {
+		if d.SourceType == "crawl" {
+			crawled[d.Title] = d
+		}
+	}
+	if len(crawled) != 2 {
+		t.Fatalf("crawled docs = %v, want Page A and Page B", crawled)
+	}
+	for _, title := range []string{"Page A", "Page B"} {
+		d := crawled[title]
+		if d.Status != "ready" || d.SourceURL == "" {
+			t.Fatalf("crawled %q = %+v, want ready with source_url", title, d)
+		}
+	}
+
+	// Re-crawling page A refreshes the same document (no duplicate row).
+	if err := ingest.NewQueue(st).EnqueueCrawl(ctx, seedDoc.WorkspaceID, site.URL+"/a", true); err != nil {
+		t.Fatalf("re-crawl enqueue: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		job, _ := st.ClaimJob(ctx)
+		if job == nil {
+			break
+		}
+		worker.Dispatch(ctx, *job)
+	}
+	var docCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM documents WHERE workspace_id = $1`, seedDoc.WorkspaceID).Scan(&docCount); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if docCount != 3 {
+		t.Fatalf("after re-crawl documents = %d, want still 3 (upsert, not duplicate)", docCount)
+	}
+}
+
 // sleepyAI mimics a Render free-tier AI service: /ingest answers with the given
 // statuses in order (0 = success), /healthz always succeeds.
 type sleepyAI struct {

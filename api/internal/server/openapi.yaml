@@ -162,6 +162,31 @@ paths:
       responses:
         "202": { description: Re-queued }
         "404": { $ref: "#/components/responses/Error" }
+  /workspaces/{id}/crawls:
+    post:
+      tags: [Documents]
+      summary: Crawl a docs page or sitemap into the workspace
+      description: >-
+        Queues the URL for crawling. A sitemap.xml fans out into up to 25
+        page crawls; each page is extracted to plain text and stored as a
+        document (re-crawling the same URL refreshes the existing document),
+        then flows through the normal ingestion pipeline. Only public
+        http(s) hosts can be crawled — private and internal addresses are
+        rejected at request time and again at fetch time.
+      parameters: [{ $ref: "#/components/parameters/WorkspaceId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url: { type: string, example: "https://docs.acme.com/sitemap.xml" }
+      responses:
+        "202": { description: Crawl queued }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /workspaces/{id}/chat:
     post:
       tags: [Chat]
