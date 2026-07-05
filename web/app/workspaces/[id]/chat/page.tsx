@@ -53,6 +53,7 @@ export default function ChatPage() {
   const [streaming, setStreaming] = useState(false);
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [drawerOpen, setDrawerOpen] = useState(false);
 
   const threadRef = useRef<HTMLDivElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
@@ -260,49 +261,39 @@ export default function ChatPage() {
   return (
     <div className="flex h-[100dvh] bg-slate-50">
       <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-200 bg-white md:flex">
-        <div className="p-3">
-          <button
-            onClick={newChat}
-            className="w-full rounded-lg bg-indigo-600 py-2 text-sm font-semibold text-white transition hover:bg-indigo-700"
-          >
-            New chat
-          </button>
-        </div>
-        <nav className="flex-1 space-y-0.5 overflow-y-auto px-2 pb-4">
-          {conversations.length === 0 ? (
-            <p className="px-2 pt-2 text-xs text-slate-400">
-              Your conversations will appear here.
-            </p>
-          ) : (
-            conversations.map((c) => (
-              <div
-                key={c.id}
-                className={`group flex items-center rounded-lg text-sm ${
-                  c.id === conversationId
-                    ? "bg-indigo-50 text-indigo-700"
-                    : "text-slate-700 hover:bg-slate-100"
-                }`}
-              >
-                <button
-                  onClick={() => void openConversation(c.id)}
-                  className="min-w-0 flex-1 truncate px-3 py-2 text-left"
-                  title={c.title}
-                >
-                  {c.title}
-                </button>
-                <button
-                  onClick={() => void removeConversation(c.id)}
-                  aria-label="Delete conversation"
-                  title="Delete conversation"
-                  className="mr-1 hidden h-6 w-6 shrink-0 items-center justify-center rounded text-slate-400 hover:bg-slate-200 hover:text-slate-700 group-hover:flex"
-                >
-                  ×
-                </button>
-              </div>
-            ))
-          )}
-        </nav>
+        <ConversationList
+          conversations={conversations}
+          activeId={conversationId}
+          onNew={newChat}
+          onOpen={(id) => void openConversation(id)}
+          onDelete={(id) => void removeConversation(id)}
+        />
       </aside>
+
+      {drawerOpen && (
+        <div className="fixed inset-0 z-40 md:hidden" role="dialog" aria-label="Conversations">
+          <button
+            aria-label="Close conversations"
+            onClick={() => setDrawerOpen(false)}
+            className="absolute inset-0 bg-slate-900/40"
+          />
+          <div className="absolute inset-y-0 left-0 flex w-72 max-w-[85vw] flex-col bg-white shadow-xl">
+            <ConversationList
+              conversations={conversations}
+              activeId={conversationId}
+              onNew={() => {
+                newChat();
+                setDrawerOpen(false);
+              }}
+              onOpen={(id) => {
+                void openConversation(id);
+                setDrawerOpen(false);
+              }}
+              onDelete={(id) => void removeConversation(id)}
+            />
+          </div>
+        </div>
+      )}
 
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="shrink-0 border-b border-slate-200 bg-white">
@@ -315,6 +306,13 @@ export default function ChatPage() {
             >
               ←
             </Link>
+            <button
+              onClick={() => setDrawerOpen(true)}
+              className="rounded-lg border border-slate-200 px-2.5 py-1 text-sm text-slate-600 hover:bg-slate-100 md:hidden"
+              aria-label="Open conversations"
+            >
+              ☰
+            </button>
             <Link href="/dashboard" className="text-lg font-bold tracking-tight">
               rag<span className="text-indigo-600">desk</span>
             </Link>
@@ -397,6 +395,70 @@ export default function ChatPage() {
       </div>
       </div>
     </div>
+  );
+}
+
+function ConversationList({
+  conversations,
+  activeId,
+  onNew,
+  onOpen,
+  onDelete,
+}: {
+  conversations: Conversation[];
+  activeId: string | null;
+  onNew: () => void;
+  onOpen: (id: string) => void;
+  onDelete: (id: string) => void;
+}) {
+  return (
+    <>
+      <div className="p-3">
+        <button
+          onClick={onNew}
+          className="w-full rounded-lg bg-indigo-600 py-2 text-sm font-semibold text-white transition hover:bg-indigo-700"
+        >
+          New chat
+        </button>
+      </div>
+      <nav className="flex-1 space-y-0.5 overflow-y-auto px-2 pb-4">
+        {conversations.length === 0 ? (
+          <p className="px-2 pt-2 text-xs text-slate-400">Your conversations will appear here.</p>
+        ) : (
+          conversations.map((c) => (
+            <div
+              key={c.id}
+              className={`group flex items-center rounded-lg text-sm ${
+                c.id === activeId
+                  ? "bg-indigo-50 text-indigo-700"
+                  : "text-slate-700 hover:bg-slate-100"
+              }`}
+            >
+              <button
+                onClick={() => onOpen(c.id)}
+                className="flex min-w-0 flex-1 items-center gap-1.5 px-3 py-2 text-left"
+                title={c.title}
+              >
+                <span className="min-w-0 flex-1 truncate">{c.title}</span>
+                {c.source !== "app" && (
+                  <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-slate-500">
+                    {c.source}
+                  </span>
+                )}
+              </button>
+              <button
+                onClick={() => onDelete(c.id)}
+                aria-label="Delete conversation"
+                title="Delete conversation"
+                className="mr-1 hidden h-6 w-6 shrink-0 items-center justify-center rounded text-slate-400 hover:bg-slate-200 hover:text-slate-700 group-hover:flex"
+              >
+                ×
+              </button>
+            </div>
+          ))
+        )}
+      </nav>
+    </>
   );
 }
 
