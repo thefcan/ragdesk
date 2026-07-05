@@ -220,6 +220,24 @@ export function deleteConversation(token: string, workspaceId: string, conversat
   }).then(handle<Record<string, never>>);
 }
 
+export type Insights = {
+  questions: number;
+  answers: number;
+  unanswered: number;
+  cited_answers: number;
+  sourced_answers: number;
+  avg_sources: number;
+  channels: { source: string; questions: number }[];
+  documents: { status: string; count: number }[];
+  daily: { day: string; questions: number }[];
+};
+
+export function getInsights(token: string, workspaceId: string) {
+  return fetch(`${API_URL}/workspaces/${workspaceId}/insights`, {
+    headers: headers(token),
+  }).then(handle<Insights>);
+}
+
 export type WidgetKey = {
   id: string;
   workspace_id: string;
