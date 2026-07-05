@@ -126,6 +126,7 @@ func (s *Server) routes() {
 				r.Get("/workspaces/{id}/api-keys", s.handleListAPIKeys)
 				r.Post("/workspaces/{id}/api-keys", s.handleCreateAPIKey)
 				r.Post("/workspaces/{id}/api-keys/{keyId}/revoke", s.handleRevokeAPIKey)
+				r.Get("/workspaces/{id}/insights", s.handleInsights)
 				r.Get("/workspaces/{id}/billing", s.handleGetBilling)
 				r.Post("/workspaces/{id}/billing/checkout", s.handleCheckout)
 				r.Post("/workspaces/{id}/billing/portal", s.handlePortal)

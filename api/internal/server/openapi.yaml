@@ -453,6 +453,18 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "402": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
+  /workspaces/{id}/insights:
+    get:
+      tags: [Insights]
+      summary: Answer-quality and usage metrics for the workspace
+      description: >-
+        Computed live from persisted transcripts: citation and retrieval
+        rates, unanswered questions, per-channel volume (app/widget/api), a
+        14-day daily series and document ingestion health.
+      parameters: [{ $ref: "#/components/parameters/WorkspaceId" }]
+      responses:
+        "200": { description: Insights snapshot }
+        "404": { $ref: "#/components/responses/Error" }
   /workspaces/{id}/billing:
     get:
       tags: [Billing]

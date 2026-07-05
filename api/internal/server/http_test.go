@@ -1040,6 +1040,54 @@ func TestStartCrawlEndpoint(t *testing.T) {
 	}
 }
 
+// TestInsightsEndpoint verifies the quality metrics reflect real transcripts.
+func TestInsightsEndpoint(t *testing.T) {
+	aiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = io.WriteString(w, `{"type":"sources","sources":[{"document_id":"d","title":"Doc","snippet":"x"}]}`+"\n")
+		_, _ = io.WriteString(w, `{"type":"token","content":"Cited answer [1]."}`+"\n")
+		_, _ = io.WriteString(w, `{"type":"done"}`+"\n")
+	}))
+	defer aiSrv.Close()
+
+	h := newTestServer(t, aiSrv.URL)
+	_, body := doJSON(t, h, http.MethodPost, "/auth/register", "", map[string]any{
+		"email": "alice@example.com", "password": "supersecret",
+	})
+	token, _ := body["token"].(string)
+	wsID, _ := body["workspace"].(map[string]any)["id"].(string)
+
+	req := httptest.NewRequest(http.MethodPost, "/workspaces/"+wsID+"/chat", strings.NewReader(`{"question":"hi"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("chat status = %d", rec.Code)
+	}
+
+	code, out := doJSON(t, h, http.MethodGet, "/workspaces/"+wsID+"/insights", token, nil)
+	if code != http.StatusOK {
+		t.Fatalf("insights status = %d, body %v", code, out)
+	}
+	for field, want := range map[string]float64{
+		"questions": 1, "answers": 1, "cited_answers": 1, "sourced_answers": 1, "unanswered": 0,
+	} {
+		if got, _ := out[field].(float64); got != want {
+			t.Fatalf("%s = %v, want %v (body %v)", field, out[field], want, out)
+		}
+	}
+	channels, _ := out["channels"].([]any)
+	if len(channels) != 1 || channels[0].(map[string]any)["source"] != "app" {
+		t.Fatalf("channels = %v", channels)
+	}
+
+	// Foreign workspaces stay invisible.
+	if code, _ := doJSON(t, h, http.MethodGet, "/workspaces/00000000-0000-0000-0000-000000000000/insights", token, nil); code != http.StatusNotFound {
+		t.Fatalf("foreign insights status = %d, want 404", code)
+	}
+}
+
 func TestChatQuestionSizeLimit(t *testing.T) {
 	h := newTestServer(t, "http://unused")
 	_, body := doJSON(t, h, http.MethodPost, "/auth/register", "", map[string]any{
