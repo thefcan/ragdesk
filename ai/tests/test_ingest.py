@@ -1,4 +1,8 @@
-"""Integration test for the ingestion pipeline against a real pgvector DB."""
+"""Integration test for the ingestion pipeline against a real pgvector DB.
+
+The chunks table is dropped and recreated, so this only ever runs against the
+dedicated AI_TEST_DATABASE_URL — never the shared DATABASE_URL.
+"""
 
 import os
 
@@ -9,6 +13,8 @@ from fastapi.testclient import TestClient
 from app.config import settings
 from app.ingest import ingest_document
 from app.main import app
+
+TEST_DB = os.getenv("AI_TEST_DATABASE_URL")
 
 # Self-contained schema: chunks carries no cross-table FKs (service boundary),
 # so the test needs no users/workspaces/documents rows.
@@ -27,13 +33,14 @@ CREATE TABLE chunks (
 """
 
 
-@pytest.mark.skipif(not os.getenv("DATABASE_URL"), reason="DATABASE_URL not set")
-def test_ingest_writes_chunks_with_embeddings():
+@pytest.mark.skipif(not TEST_DB, reason="AI_TEST_DATABASE_URL not set")
+def test_ingest_writes_chunks_with_embeddings(monkeypatch):
+    monkeypatch.setattr(settings, "database_url", TEST_DB)
     settings.embedding_provider = "fake"
     doc = "33333333-3333-3333-3333-333333333333"
     ws = "22222222-2222-2222-2222-222222222222"
 
-    with psycopg.connect(settings.database_url, autocommit=True) as conn:
+    with psycopg.connect(TEST_DB, autocommit=True) as conn:
         for stmt in SCHEMA.split(";"):
             if stmt.strip():
                 conn.execute(stmt)
@@ -41,7 +48,7 @@ def test_ingest_writes_chunks_with_embeddings():
     count = ingest_document(doc, ws, "abcdefghij" * 250)
     assert count >= 3
 
-    with psycopg.connect(settings.database_url) as conn:
+    with psycopg.connect(TEST_DB) as conn:
         stored = conn.execute(
             "SELECT count(*) FROM chunks WHERE document_id = %s", (doc,)
         ).fetchone()[0]

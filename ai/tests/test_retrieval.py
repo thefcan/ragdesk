@@ -1,4 +1,9 @@
-"""Integration test for tenant-filtered vector retrieval."""
+"""Integration test for tenant-filtered vector retrieval.
+
+These tests DROP and recreate documents/chunks, so they only ever run against
+the dedicated AI_TEST_DATABASE_URL — never the shared DATABASE_URL, where the
+destructive schema would wipe the Go service's real tables.
+"""
 
 import os
 
@@ -8,6 +13,8 @@ import pytest
 from app.config import settings
 from app.ingest import ingest_document
 from app.retrieval import retrieve
+
+TEST_DB = os.getenv("AI_TEST_DATABASE_URL")
 
 SCHEMA = """
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -31,10 +38,11 @@ DOC_A = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 DOC_B = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 
 
-@pytest.mark.skipif(not os.getenv("DATABASE_URL"), reason="DATABASE_URL not set")
-def test_retrieval_is_tenant_scoped():
+@pytest.mark.skipif(not TEST_DB, reason="AI_TEST_DATABASE_URL not set")
+def test_retrieval_is_tenant_scoped(monkeypatch):
+    monkeypatch.setattr(settings, "database_url", TEST_DB)
     settings.embedding_provider = "fake"
-    with psycopg.connect(settings.database_url, autocommit=True) as conn:
+    with psycopg.connect(TEST_DB, autocommit=True) as conn:
         for stmt in SCHEMA.split(";"):
             if stmt.strip():
                 conn.execute(stmt)
@@ -56,10 +64,11 @@ def test_retrieval_is_tenant_scoped():
     assert all(r["title"] == "Workspace A Handbook" for r in results)
 
 
-@pytest.mark.skipif(not os.getenv("DATABASE_URL"), reason="DATABASE_URL not set")
-def test_retrieval_distance_threshold_filters():
+@pytest.mark.skipif(not TEST_DB, reason="AI_TEST_DATABASE_URL not set")
+def test_retrieval_distance_threshold_filters(monkeypatch):
+    monkeypatch.setattr(settings, "database_url", TEST_DB)
     settings.embedding_provider = "fake"
-    with psycopg.connect(settings.database_url, autocommit=True) as conn:
+    with psycopg.connect(TEST_DB, autocommit=True) as conn:
         for stmt in SCHEMA.split(";"):
             if stmt.strip():
                 conn.execute(stmt)

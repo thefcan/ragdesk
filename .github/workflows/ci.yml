@@ -76,7 +76,9 @@ jobs:
       run:
         working-directory: ai
     env:
-      DATABASE_URL: postgresql://ragdesk:ragdesk@localhost:5432/ragdesk_test
+      # The DB tests drop/recreate tables, so they run only against the
+      # dedicated test URL (a throwaway service container here).
+      AI_TEST_DATABASE_URL: postgresql://ragdesk:ragdesk@localhost:5432/ragdesk_test
       EMBEDDING_PROVIDER: fake
       CHAT_PROVIDER: fake
     steps:
