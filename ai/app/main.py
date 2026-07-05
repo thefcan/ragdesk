@@ -143,8 +143,18 @@ def chat(
                 }
             )
         yield json.dumps({"type": "sources", "sources": cited}) + "\n"
+        produced = False
         for token in get_chat_provider().stream(prompt):
+            produced = True
             yield json.dumps({"type": "token", "content": token}) + "\n"
+        if not produced:
+            # The model completed without a single token (e.g. a safety-empty
+            # finish) — say so instead of ending in silence.
+            no_answer = (
+                "The assistant couldn't produce an answer for this phrasing"
+                " — please try rewording the question."
+            )
+            yield json.dumps({"type": "error", "content": no_answer}) + "\n"
         yield json.dumps({"type": "done"}) + "\n"
 
     return StreamingResponse(generate(), media_type="application/x-ndjson")

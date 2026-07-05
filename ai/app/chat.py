@@ -1,12 +1,15 @@
 """Provider-agnostic chat: a streaming Ollama client and a deterministic fake."""
 
 import json
+import logging
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 
 import httpx
 
 from app.config import settings
+
+logger = logging.getLogger("ragdesk-ai")
 
 
 class ChatProvider(ABC):
@@ -55,6 +58,11 @@ class GeminiChat(ChatProvider):
                         continue
                     obj = json.loads(line[len("data:") :].strip())
                     for candidate in obj.get("candidates", []):
+                        reason = candidate.get("finishReason")
+                        if reason and reason != "STOP":
+                            # Surfaced in logs so empty answers are diagnosable
+                            # (SAFETY/RECITATION completions carry no parts).
+                            logger.warning("gemini finished with reason %s", reason)
                         for part in candidate.get("content", {}).get("parts", []):
                             token = part.get("text")
                             if token:
@@ -94,14 +102,52 @@ class FakeChat(ChatProvider):
         yield from ["Based ", "on ", "the ", "context, ", "here ", "is ", "the ", "answer."]
 
 
-def get_chat_provider() -> ChatProvider:
-    if settings.chat_provider == "fake":
+class FallbackChat(ChatProvider):
+    """Tries the primary provider, then the fallback when it is safe to.
+
+    The switch only happens while the answer is still empty: a primary that
+    errors before its first token, or finishes without producing any (e.g. a
+    free-tier 429 or a safety-empty completion), is retried on the fallback.
+    Once tokens have flowed, errors propagate — two models must never be
+    stitched into one answer.
+    """
+
+    def __init__(self, primary: ChatProvider, fallback: ChatProvider) -> None:
+        self.primary = primary
+        self.fallback = fallback
+
+    def stream(self, prompt: str) -> Iterator[str]:
+        produced = False
+        try:
+            for token in self.primary.stream(prompt):
+                produced = True
+                yield token
+        except Exception as exc:
+            if produced:
+                raise
+            logger.warning("primary chat provider failed before any token: %s", exc)
+        if produced:
+            return
+        logger.info("falling back to secondary chat provider")
+        yield from self.fallback.stream(prompt)
+
+
+def _provider_by_name(name: str) -> ChatProvider:
+    if name == "fake":
         return FakeChat()
-    if settings.chat_provider == "gemini":
+    if name == "gemini":
         return GeminiChat()
-    if settings.chat_provider == "groq":
+    if name == "groq":
         return GroqChat()
     return OllamaChat()
+
+
+def get_chat_provider() -> ChatProvider:
+    primary = _provider_by_name(settings.chat_provider)
+    fb = settings.chat_fallback_provider
+    if fb and fb != settings.chat_provider:
+        return FallbackChat(primary, _provider_by_name(fb))
+    return primary
 
 
 # Cap how much prior conversation is folded into the prompt, so follow-up

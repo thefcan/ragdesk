@@ -39,6 +39,10 @@ class Settings(BaseSettings):
 
     # Provider-agnostic chat. "fake" yields a deterministic answer for tests/CI.
     chat_provider: str = "ollama"
+    # Optional second provider tried when the primary fails before producing
+    # any token, or produces none at all (e.g. a Gemini free-tier 429 or a
+    # safety-empty completion). Same values as chat_provider; empty disables.
+    chat_fallback_provider: str = ""
     chat_model: str = "llama3.2:3b"
     retrieval_k: int = 6
     # Max cosine distance for a chunk to count as relevant (0 = identical). Looser
