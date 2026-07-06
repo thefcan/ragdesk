@@ -1,0 +1,15 @@
+# Caddy terminates TLS for both public hosts (certificates are issued and
+# renewed automatically) and proxies to the internal services.
+
+{$WEB_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy web:3000
+}
+
+{$API_DOMAIN} {
+	encode zstd gzip
+	# The chat stream is long-lived NDJSON; flush as bytes arrive.
+	reverse_proxy api:8080 {
+		flush_interval -1
+	}
+}
