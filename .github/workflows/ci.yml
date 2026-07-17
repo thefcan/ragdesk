@@ -35,7 +35,7 @@ jobs:
       DATABASE_URL: postgres://ragdesk:ragdesk@localhost:5432/ragdesk_test?sslmode=disable
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: api/go.mod
           cache-dependency-path: api/go.sum
