@@ -47,9 +47,14 @@ expire keeps the whole stack at $0 without that cliff.
      connections below what several services reconnecting after a cold start
      will ask for.
 3. In Render: **New → Blueprint**, connect your fork. Render reads `render.yaml`
-   and provisions every service, then prompts for `DATABASE_URL` — that is the
-   `ragdesk-db` environment group, shared by the API and the AI service, so you
-   paste the connection string **once**.
+   and provisions every service, prompting for the values marked `sync: false`
+   — `DATABASE_URL` among them.
+
+   > Paste the **same** connection string for **both** `ragdesk-ai` and
+   > `ragdesk-api`. They share one database and nothing verifies that they
+   > agree, so a typo in one produces a half-working stack. An environment
+   > group would carry the value once, but Render ignores `sync: false` inside
+   > a group, and a database URL is not something to commit to the repo.
 4. `REDIS_URL`, `JWT_SECRET` and the shared `AI_INTERNAL_TOKEN` are still wired
    **automatically**.
 5. After the first deploy, set these URL values (they depend on the hostnames

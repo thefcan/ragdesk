@@ -18,20 +18,15 @@
 # Supabase — both ship pgvector, which this schema requires) keeps the stack at
 # $0 without the 30-day cliff.
 #
-# One group, one value, two consumers: the API and the AI service must agree on
-# the database, and pasting the same connection string into two services is how
-# they silently stop agreeing.
-envVarGroups:
-  - name: ragdesk-db
-    envVars:
-      # Connection string from your external Postgres. It MUST carry
-      # `?sslmode=require` — Render's internal database URL did not need it,
-      # a hosted one does, and without it the connection fails in a way that
-      # looks exactly like a missing database. Prefer the provider's *pooled*
-      # host: free instances cap connections well below what five services
-      # reconnecting on every cold start will ask for.
-      - key: DATABASE_URL
-        sync: false
+# DATABASE_URL is therefore a `sync: false` placeholder on each service that
+# needs it, filled in from the dashboard. An environment group would express
+# "one value, two consumers" better, but Render ignores `sync: false` inside
+# an env var group, so a secret cannot travel that way — the group would sync
+# with the variable simply absent.
+#
+# It is consequently declared TWICE, on ragdesk-ai and ragdesk-api, and the two
+# must hold the identical value: they are the same database. A mismatch fails
+# exactly like the outage this file exists to prevent.
 
 services:
   # Redis-compatible cache + ingestion queue.
@@ -51,6 +46,14 @@ services:
     envVars:
       - key: PORT
         value: "8000"
+      # Your external Postgres. MUST carry `?sslmode=require` — Render's own
+      # database URL did not need it, a hosted one does, and without it the
+      # failure looks exactly like a missing database. Prefer the provider's
+      # *pooled* host: free instances cap connections below what these
+      # services ask for when they all reconnect after a cold start.
+      # Identical to ragdesk-api's copy below — same database.
+      - key: DATABASE_URL
+        sync: false
       - key: EMBEDDING_PROVIDER
         value: fake # "gemini" for real hosted embeddings (free tier)
       - key: CHAT_PROVIDER
@@ -65,8 +68,6 @@ services:
       #   sync: false
       - key: INTERNAL_TOKEN
         generateValue: true # shared with the API below
-    envVarGroups:
-      - ragdesk-db # DATABASE_URL
 
   # Go core API (tenancy, documents, billing). Fronts the AI service.
   - type: web
@@ -81,6 +82,11 @@ services:
         value: "8080"
       - key: RAGDESK_ENV
         value: production
+      # Must be byte-identical to ragdesk-ai's DATABASE_URL above — the two
+      # services read and write the same database, and nothing checks that
+      # they agree.
+      - key: DATABASE_URL
+        sync: false
       - key: REDIS_URL
         fromService:
           type: keyvalue
@@ -107,8 +113,6 @@ services:
       #   sync: false
       # - key: STRIPE_WEBHOOK_SECRET
       #   sync: false
-    envVarGroups:
-      - ragdesk-db # DATABASE_URL
 
   # Next.js web app.
   - type: web

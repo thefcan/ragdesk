@@ -173,7 +173,7 @@ Every push to `main` builds and publishes both service images to GHCR
 on any container host. A one-click **Render Blueprint** ([`render.yaml`](render.yaml))
 provisions Redis, the API, the AI service and the web app on the free tier —
 Redis and the shared secrets are wired automatically. Postgres + pgvector comes
-from a free provider that does not expire (Neon, Supabase): you paste one
+from a free provider that does not expire (Neon, Supabase): you supply the
 connection string, because Render's own free Postgres is deleted after 30 days
 and takes the whole stack down with it.
 
