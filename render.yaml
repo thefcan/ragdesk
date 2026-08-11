@@ -1,19 +1,32 @@
 # Render Blueprint — one-click deploy of the whole ragdesk stack on Render's
-# free tier. Postgres (with pgvector), a Redis-compatible Key Value store, the
-# Go API, the Python AI service and the Next.js web app.
+# free tier: a Redis-compatible Key Value store, the Go API, the Python AI
+# service and the Next.js web app. Postgres (with pgvector) lives OFF Render —
+# see the env group below.
 #
-# DATABASE_URL, REDIS_URL and the shared secrets are wired automatically. A few
-# URL values depend on the hostnames Render assigns, so they are marked
+# REDIS_URL and the shared secrets are wired automatically. DATABASE_URL and a
+# few URL values that depend on Render-assigned hostnames are marked
 # `sync: false` — fill them in after the first deploy (see docs/deploy.md).
 #
 # The deploy defaults to the deterministic `fake` LLM providers so it runs at $0
 # with no model server or API key. To get real answers, plug a hosted provider
 # into the provider-agnostic AI layer (see docs/deploy.md).
 
-databases:
-  - name: ragdesk-db
-    plan: free
-    postgresMajorVersion: "16"
+# Postgres is deliberately NOT declared here. Render's free Postgres expires
+# after 30 days: the instance stops, its internal hostname stops resolving, and
+# every service that migrates on boot crash-loops on "no such host" until
+# someone notices. A free Postgres from a provider that does not expire (Neon,
+# Supabase — both ship pgvector, which this schema requires) keeps the stack at
+# $0 without the 30-day cliff.
+#
+# DATABASE_URL is therefore a `sync: false` placeholder on each service that
+# needs it, filled in from the dashboard. An environment group would express
+# "one value, two consumers" better, but Render ignores `sync: false` inside
+# an env var group, so a secret cannot travel that way — the group would sync
+# with the variable simply absent.
+#
+# It is consequently declared TWICE, on ragdesk-ai and ragdesk-api, and the two
+# must hold the identical value: they are the same database. A mismatch fails
+# exactly like the outage this file exists to prevent.
 
 services:
   # Redis-compatible cache + ingestion queue.
@@ -33,10 +46,14 @@ services:
     envVars:
       - key: PORT
         value: "8000"
+      # Your external Postgres. MUST carry `?sslmode=require` — Render's own
+      # database URL did not need it, a hosted one does, and without it the
+      # failure looks exactly like a missing database. Prefer the provider's
+      # *pooled* host: free instances cap connections below what these
+      # services ask for when they all reconnect after a cold start.
+      # Identical to ragdesk-api's copy below — same database.
       - key: DATABASE_URL
-        fromDatabase:
-          name: ragdesk-db
-          property: connectionString
+        sync: false
       - key: EMBEDDING_PROVIDER
         value: fake # "gemini" for real hosted embeddings (free tier)
       - key: CHAT_PROVIDER
@@ -65,10 +82,11 @@ services:
         value: "8080"
       - key: RAGDESK_ENV
         value: production
+      # Must be byte-identical to ragdesk-ai's DATABASE_URL above — the two
+      # services read and write the same database, and nothing checks that
+      # they agree.
       - key: DATABASE_URL
-        fromDatabase:
-          name: ragdesk-db
-          property: connectionString
+        sync: false
       - key: REDIS_URL
         fromService:
           type: keyvalue
