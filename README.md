@@ -171,8 +171,11 @@ code; usage is metered durably in Postgres and enforced at the API edge.
 Every push to `main` builds and publishes both service images to GHCR
 (`ghcr.io/thefcan/ragdesk-api`, `ghcr.io/thefcan/ragdesk-ai`), so the stack runs
 on any container host. A one-click **Render Blueprint** ([`render.yaml`](render.yaml))
-provisions Postgres + pgvector, Redis, the API, the AI service and the web app on
-the free tier — Postgres, Redis and the shared secrets are wired automatically.
+provisions Redis, the API, the AI service and the web app on the free tier —
+Redis and the shared secrets are wired automatically. Postgres + pgvector comes
+from a free provider that does not expire (Neon, Supabase): you paste one
+connection string, because Render's own free Postgres is deleted after 30 days
+and takes the whole stack down with it.
 
 See **[`docs/deploy.md`](docs/deploy.md)** for the full guide (Render, Fly.io,
 Vercel, or your own `docker compose`).

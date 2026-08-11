@@ -1,19 +1,37 @@
 # Render Blueprint — one-click deploy of the whole ragdesk stack on Render's
-# free tier. Postgres (with pgvector), a Redis-compatible Key Value store, the
-# Go API, the Python AI service and the Next.js web app.
+# free tier: a Redis-compatible Key Value store, the Go API, the Python AI
+# service and the Next.js web app. Postgres (with pgvector) lives OFF Render —
+# see the env group below.
 #
-# DATABASE_URL, REDIS_URL and the shared secrets are wired automatically. A few
-# URL values depend on the hostnames Render assigns, so they are marked
+# REDIS_URL and the shared secrets are wired automatically. DATABASE_URL and a
+# few URL values that depend on Render-assigned hostnames are marked
 # `sync: false` — fill them in after the first deploy (see docs/deploy.md).
 #
 # The deploy defaults to the deterministic `fake` LLM providers so it runs at $0
 # with no model server or API key. To get real answers, plug a hosted provider
 # into the provider-agnostic AI layer (see docs/deploy.md).
 
-databases:
+# Postgres is deliberately NOT declared here. Render's free Postgres expires
+# after 30 days: the instance stops, its internal hostname stops resolving, and
+# every service that migrates on boot crash-loops on "no such host" until
+# someone notices. A free Postgres from a provider that does not expire (Neon,
+# Supabase — both ship pgvector, which this schema requires) keeps the stack at
+# $0 without the 30-day cliff.
+#
+# One group, one value, two consumers: the API and the AI service must agree on
+# the database, and pasting the same connection string into two services is how
+# they silently stop agreeing.
+envVarGroups:
   - name: ragdesk-db
-    plan: free
-    postgresMajorVersion: "16"
+    envVars:
+      # Connection string from your external Postgres. It MUST carry
+      # `?sslmode=require` — Render's internal database URL did not need it,
+      # a hosted one does, and without it the connection fails in a way that
+      # looks exactly like a missing database. Prefer the provider's *pooled*
+      # host: free instances cap connections well below what five services
+      # reconnecting on every cold start will ask for.
+      - key: DATABASE_URL
+        sync: false
 
 services:
   # Redis-compatible cache + ingestion queue.
@@ -33,10 +51,6 @@ services:
     envVars:
       - key: PORT
         value: "8000"
-      - key: DATABASE_URL
-        fromDatabase:
-          name: ragdesk-db
-          property: connectionString
       - key: EMBEDDING_PROVIDER
         value: fake # "gemini" for real hosted embeddings (free tier)
       - key: CHAT_PROVIDER
@@ -51,6 +65,8 @@ services:
       #   sync: false
       - key: INTERNAL_TOKEN
         generateValue: true # shared with the API below
+    envVarGroups:
+      - ragdesk-db # DATABASE_URL
 
   # Go core API (tenancy, documents, billing). Fronts the AI service.
   - type: web
@@ -65,10 +81,6 @@ services:
         value: "8080"
       - key: RAGDESK_ENV
         value: production
-      - key: DATABASE_URL
-        fromDatabase:
-          name: ragdesk-db
-          property: connectionString
       - key: REDIS_URL
         fromService:
           type: keyvalue
@@ -95,6 +107,8 @@ services:
       #   sync: false
       # - key: STRIPE_WEBHOOK_SECRET
       #   sync: false
+    envVarGroups:
+      - ragdesk-db # DATABASE_URL
 
   # Next.js web app.
   - type: web

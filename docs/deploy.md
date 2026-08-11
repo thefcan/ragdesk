@@ -27,16 +27,32 @@ docker pull ghcr.io/thefcan/ragdesk-ai:latest
 
 ## One-click deploy — Render Blueprint ($0)
 
-[`render.yaml`](../render.yaml) describes the full stack: Postgres (with
-pgvector), a Redis-compatible Key Value store, the API, the AI service and the
-web app — all on Render's free tier.
+[`render.yaml`](../render.yaml) describes a Redis-compatible Key Value store,
+the API, the AI service and the web app — all on Render's free tier. Postgres
+comes from elsewhere, for a reason worth knowing: **Render's free Postgres
+expires after 30 days.** When it does, the instance stops and its internal
+hostname stops resolving, so every service that migrates on boot crash-loops on
+`no such host` until someone opens the logs. A free Postgres that does not
+expire keeps the whole stack at $0 without that cliff.
 
 1. **Fork** this repo.
-2. In Render: **New → Blueprint**, connect your fork. Render reads `render.yaml`
-   and provisions every service.
-3. `DATABASE_URL`, `REDIS_URL`, `JWT_SECRET` and the shared `AI_INTERNAL_TOKEN`
-   are wired **automatically**.
-4. After the first deploy, set these URL values (they depend on the hostnames
+2. **Create a free Postgres with pgvector** — [Neon](https://neon.tech) or
+   [Supabase](https://supabase.com) both work; the schema needs the `vector`
+   extension, and the migrations create it themselves on first boot. Copy the
+   connection string, and make sure it:
+   - ends with **`?sslmode=require`** — Render's own database URL did not need
+     it, a hosted one does, and without it the failure looks identical to a
+     missing database;
+   - uses the provider's **pooled** host if it offers one — free instances cap
+     connections below what several services reconnecting after a cold start
+     will ask for.
+3. In Render: **New → Blueprint**, connect your fork. Render reads `render.yaml`
+   and provisions every service, then prompts for `DATABASE_URL` — that is the
+   `ragdesk-db` environment group, shared by the API and the AI service, so you
+   paste the connection string **once**.
+4. `REDIS_URL`, `JWT_SECRET` and the shared `AI_INTERNAL_TOKEN` are still wired
+   **automatically**.
+5. After the first deploy, set these URL values (they depend on the hostnames
    Render assigns) and redeploy:
 
    | Service | Variable | Value |
@@ -46,10 +62,12 @@ web app — all on Render's free tier.
    | ragdesk-api | `WEB_BASE_URL` | `https://ragdesk-web.onrender.com` |
    | ragdesk-web | `NEXT_PUBLIC_API_URL` | `https://ragdesk-api.onrender.com` |
 
-5. Open the web URL and register. 🎉
+6. Open the web URL and register. 🎉
 
-> Render's free Postgres is time-limited and free services sleep when idle —
-> fine for a demo. For always-on, bump the relevant plans.
+> Render's free services sleep when idle, so the first request after a quiet
+> spell waits on a cold start — fine for a demo. For always-on, bump the
+> relevant plans. The database is no longer on that clock: it lives outside
+> Render precisely so nothing expires out from under the stack.
 
 ## Embedding the widget
 
